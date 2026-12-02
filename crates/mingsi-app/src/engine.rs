@@ -60,6 +60,10 @@ pub const COMMAND_QUEUE: usize = 64;
 /// 进度落盘的节流步长(秒)。心跳每 500ms 一跳,照那个频率写就是每秒两次同样的行;
 /// 一半的播放会话超过五分钟,攒到 5 秒再写的代价是崩溃时最多丢 5 秒。
 pub const RESUME_SAVE_STEP: i64 = 5;
+/// 自动切歌连着多少首放不出来就认输。失败的那首跳过去以后,下一跳心跳自然试再下一首,
+/// 所以这个数等于「愿意为一条坏队列空转几跳」的预算:八跳四秒,够跨过几首下架的歌,
+/// 也不至于在断网时把整条队列干瞪眼刷一遍。
+pub const MAX_AUTO_SKIP: usize = 8;
 /// 开机自动校验发现登录已过期时的提示。说清代价,不然用户只会觉得收藏无故空了。
 const AUTH_EXPIRED_HINT: &str = "登录已过期,重新登录后才能刷新收藏与历史";
 /// 校验答「说不准」时的提示。不能催重登——这一档里有一半只是接口拒了一次,账号本身可能还是对的。
@@ -257,6 +261,7 @@ impl EngineHandle {
                     // 三项偏好的当前值就是刚喂进去的那一份,库里已是最新,不必标脏。
                     dirty_prefs: false,
                     saved_secs: session.resume.map_or(0, |item| item.secs.floor() as i64),
+                    auto_skips: 0,
                     cmd: cmd_rx,
                     tx: ev_tx,
                 };
@@ -483,8 +488,21 @@ struct Worker {
     dirty_prefs: bool,
     /// 最近一次写进库里的秒数(取整)。拿它做减法才知道位置有没有走出节流窗。
     saved_secs: i64,
+    /// 自动切歌连着失败了几首。真的放出来一首就归零,连到 [`MAX_AUTO_SKIP`] 才认输停车。
+    auto_skips: usize,
     cmd: Receiver<Command>,
     tx: Sender<Event>,
+}
+
+/// 「换一首就有望成」的那类失败:只有这一首自己取不到流。
+///
+/// 其余的错都不是「这一首坏了」:要登录与音源没注册是整条队列一起坏,库写不进去与
+/// 下标越界更是换多少首都一样。拿着它们往后试只会白刷网络,该停下就得停下说一声。
+pub fn broken_track_error(err: &PlayerError) -> bool {
+    matches!(
+        err,
+        PlayerError::Source(_) | PlayerError::NoSource(_) | PlayerError::NoPlayableStream(_)
+    )
 }
 
 impl Worker {
@@ -923,7 +941,7 @@ impl Worker {
                 self.audio_on = true;
                 self.emit_playing();
             }
-            Err(e) => self.report_play_error(&e),
+            Err(e) => self.play_failed(&e),
         }
         // 建队已发生,即使取流失败,队列也要给 UI。
         self.emit_queue();
@@ -935,6 +953,20 @@ impl Worker {
         if matches!(err, PlayerError::NeedsLogin(_)) {
             self.refresh_status();
         }
+    }
+
+    /// 用户亲手点下去的那一次起播没成。
+    ///
+    /// 报一句就停在原地是最坏的处理:播放条还挂着上一首,列表里另有几十首能听的,
+    /// 而 `tick` 见不到在播的曲目就什么都不会做 —— 用户只能回列表重新挑。所以只要
+    /// 失败的原因是「这一首坏了」,就把连败额度武装起来,交给下一跳心跳替用户往后试,
+    /// 与自动切歌同一条路。其余的错往后试也不会变好,照实说一句就完。
+    fn play_failed(&mut self, err: &PlayerError) {
+        if !broken_track_error(err) {
+            return self.report_play_error(err);
+        }
+        self.auto_skips = 1;
+        self.notice(NoticeLevel::Warn, format!("这首放不出来,先跳下一首: {err}"));
     }
 
     fn toggle_play(&mut self) {
@@ -973,7 +1005,7 @@ impl Worker {
                 self.emit_playing();
                 self.seek_saved();
             }
-            Err(e) => self.report_play_error(&e),
+            Err(e) => self.play_failed(&e),
         }
         self.emit_queue();
     }
@@ -1041,27 +1073,22 @@ impl Worker {
         // 落盘排在最前面:没歌在播时用户照样会拧音量、换模式,那一次的改动不该拖到退出才写。
         self.persist();
         if self.player.now_playing().is_none() {
+            // 一首都没起来,手上却还压着「往后试」的额度:那是手动起播撞上坏歌留下的账,
+            // 见 [`Worker::play_failed`]。不补这一跳,播放条会一直挂着上一首直到永远。
+            if self.auto_skips > 0 && self.player.queue_len() > 0 {
+                self.recover_next();
+            }
             return;
         }
         match self.player.poll_finished() {
             Ok(true) => {
-                if self.player.now_playing().is_none() {
-                    self.audio_on = false;
-                    self.emit(Event::Stopped);
-                } else {
-                    self.audio_on = true;
-                    self.emit_playing();
-                }
-                // 自动切歌后当前下标变了,抽屉里的高亮要跟上。
-                self.emit_queue();
+                self.report_advance();
                 return;
             }
-            Ok(false) => {}
+            // 位置还在走,说明这一首确实放出来了:连败计数归零。
+            Ok(false) => self.auto_skips = 0,
             Err(e) => {
-                self.notice(NoticeLevel::Error, format!("自动切歌失败: {e}"));
-                self.player.stop();
-                self.audio_on = false;
-                self.emit(Event::Stopped);
+                self.auto_skip(&e);
                 return;
             }
         }
@@ -1069,6 +1096,71 @@ impl Worker {
             let secs = self.player.position_secs();
             self.emit(Event::Position { secs });
         }
+    }
+
+    /// 切歌切完了该报什么。落在真能响的一首上就亮播放态;顺序模式走到队尾是「停下」
+    /// 而不是「换一首」,播放条凭空清空,这一句得说。
+    fn report_advance(&mut self) {
+        self.auto_skips = 0;
+        if self.player.now_playing().is_none() {
+            self.notice(NoticeLevel::Info, "队列放到最后一首,已经停下了");
+            self.audio_on = false;
+            self.emit(Event::Stopped);
+        } else {
+            self.audio_on = true;
+            self.emit_playing();
+        }
+        // 自动切歌后当前下标变了,抽屉里的高亮要跟上。
+        self.emit_queue();
+    }
+
+    /// 队列里还有歌、手上却一首都没起来时的那一次「往后试一首」。
+    /// 与自动切歌共用同一套计数与封顶,只是这一回连「刚放完的旧轨」都没有可依赖,
+    /// 得由心跳主动推一把。
+    fn recover_next(&mut self) {
+        match self.player.next() {
+            Ok(()) => self.report_advance(),
+            Err(e) => self.auto_skip(&e),
+        }
+    }
+
+    /// 播完自动切歌时那一首没放出来。**不能一键停车**:一次失败就把整条队列判死,
+    /// 播放条静默清空,用户只能回列表重新挑 —— 而队列里通常还有一大半是能播的。
+    ///
+    /// 跳过去就行:`next()` 已经把落点挪到失败那首之后,而 `now_playing` 仍是刚放完的
+    /// 旧轨、照样被判为「已放完」,于是下一跳心跳自然再往后试一首。连败到封顶才认输。
+    fn auto_skip(&mut self, err: &PlayerError) {
+        // 不是「这一首坏了」就没什么可跳的:继续往后试只会白刷网络。计数也得跟着清掉,
+        // 否则心跳会拿着额度一直撞同一堵墙,toast 刷成一片。
+        if !broken_track_error(err) {
+            self.auto_skips = 0;
+            self.report_play_error(err);
+            self.player.stop();
+            self.audio_on = false;
+            self.emit(Event::Stopped);
+            return;
+        }
+        self.auto_skips += 1;
+        let message = err.to_string();
+        eprintln!("自动切歌第 {} 次失败: {message}", self.auto_skips);
+        if self.auto_skips < MAX_AUTO_SKIP {
+            // 只在头一次点名:同一场故障刷八条 toast 只会盖住界面。
+            if self.auto_skips == 1 {
+                self.notice(
+                    NoticeLevel::Warn,
+                    format!("这首放不出来,先跳下一首: {message}"),
+                );
+            }
+            return;
+        }
+        self.auto_skips = 0;
+        self.notice(
+            NoticeLevel::Error,
+            format!("连着 {MAX_AUTO_SKIP} 首都放不出来,已停止播放: {message}"),
+        );
+        self.player.stop();
+        self.audio_on = false;
+        self.emit(Event::Stopped);
     }
 
     fn emit_playing(&self) {
@@ -1167,7 +1259,7 @@ impl Worker {
                 self.audio_on = true;
                 self.emit_playing();
             }
-            Err(e) => self.report_play_error(&e),
+            Err(e) => self.play_failed(&e),
         }
         self.emit_queue();
     }
@@ -1187,7 +1279,7 @@ impl Worker {
                         }
                         Err(e) => {
                             self.audio_on = false;
-                            self.report_play_error(&e);
+                            self.play_failed(&e);
                             // 落点取流失败也算「没在播了」,别让界面继续亮着播放态。
                             self.emit_playing();
                         }
@@ -2100,6 +2192,8 @@ mod tests {
         charts: Vec<Playlist>,
         /// 让榜单那一枪故意失败,用来钉「榜挂了不能拖下整页」。
         charts_err: bool,
+        /// 让这些平台曲目 id 的解析故意失败。用来钉「一首坏了不能把整条队列判死」。
+        resolve_fail: Vec<String>,
         album: AlbumDetail,
         artist: ArtistDetail,
         pages: Vec<ImportPage>,
@@ -2137,6 +2231,7 @@ mod tests {
                 discover: Vec::new(),
                 charts: Vec::new(),
                 charts_err: false,
+                resolve_fail: Vec::new(),
                 album: album_of("一张专辑", vec![track("a1", "专辑曲")]),
                 artist: artist_of("一位艺人", vec![track("t1", "艺人曲")]),
                 pages: Vec::new(),
@@ -2259,6 +2354,9 @@ mod tests {
         }
         fn resolve(&self, track: &Track, _quality: &str) -> Result<Playback, SourceError> {
             self.note(&format!("resolve:{}", track.id));
+            if self.resolve_fail.iter().any(|bad| bad == &track.id) {
+                return Err(SourceError::Other(format!("{} 拿不到地址", track.id)));
+            }
             Ok(Playback {
                 url: "https://cdn.example.org/a.mp3?sign=x".into(),
                 quality: "standard".into(),
@@ -2464,6 +2562,7 @@ mod tests {
             resume: None,
             dirty_prefs: false,
             saved_secs: 0,
+            auto_skips: 0,
             cmd: cmd_rx,
             tx: ev_tx,
         };
@@ -2970,6 +3069,217 @@ mod tests {
         let second = find(drain(&rx), is_playing).expect("应切到第二首");
         assert_eq!(second.title, "短二");
         assert_eq!(worker.player.current_index(), Some(1));
+    }
+
+    #[test]
+    fn a_broken_track_is_skipped_instead_of_parking_the_queue() {
+        let mut fake = Fake {
+            tracks: vec![track("1", "短一"), track("2", "坏了"), track("3", "短三")],
+            resolve_fail: vec!["2".into()],
+            ..Default::default()
+        };
+        for t in &mut fake.tracks {
+            t.duration_seconds = Some(0.05);
+        }
+        let (mut worker, rx, _, _) = harness(Some(fake));
+        worker.player.set_mode(PlayerMode::Sequential);
+        worker.handle(Command::Search { query: "q".into() });
+        worker.handle(Command::PlayFrom {
+            list: ListKind::Results,
+            index: 0,
+        });
+        drain(&rx);
+        std::thread::sleep(Duration::from_millis(150));
+        // 第一跳撞上坏的那首:只能点名,不能停车。
+        worker.tick();
+        let events = drain(&rx);
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Stopped)),
+            "一首坏了不能把播放条清空"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Notice {
+                level: NoticeLevel::Warn,
+                ..
+            }
+        )));
+        assert_eq!(
+            worker.player.current_index(),
+            Some(1),
+            "落点已经往后挪了一首"
+        );
+        assert_eq!(worker.auto_skips, 1);
+        // 下一跳接着往后试:坏的那首留在身后,第三首该正常响起来。
+        worker.tick();
+        let events = drain(&rx);
+        let third = find(events, is_playing).expect("该切到第三首");
+        assert_eq!(third.title, "短三");
+        assert_eq!(worker.auto_skips, 0, "放出来一首,连败计数就该归零");
+    }
+
+    #[test]
+    fn only_a_broken_track_is_worth_trying_the_next_one() {
+        // 武装「往后试」的门槛得钉住:越界与库错误换多少首都一样,试下去只是白刷网络。
+        assert!(broken_track_error(&PlayerError::Source(
+            SourceError::Other("拿不到地址".into())
+        )));
+        assert!(broken_track_error(&PlayerError::NoPlayableStream(1)));
+        assert!(!broken_track_error(&PlayerError::NeedsLogin(
+            "huawei".into()
+        )));
+        assert!(!broken_track_error(&PlayerError::QueueIndexOutOfBounds(9)));
+        assert!(!broken_track_error(&PlayerError::QueueEmpty));
+    }
+
+    #[test]
+    fn a_broken_first_track_is_not_the_end_of_the_queue() {
+        // 现场:点开列表第一首就取流失败。旧写法只报一句就停,而心跳见不到在播的曲目
+        // 就什么都不会做 —— 后面那几十首再能听,也不会有人替用户试一次。
+        let mut fake = Fake {
+            tracks: vec![track("1", "坏了"), track("2", "短二")],
+            resolve_fail: vec!["1".into()],
+            ..Default::default()
+        };
+        for t in &mut fake.tracks {
+            t.duration_seconds = Some(0.05);
+        }
+        let (mut worker, rx, _, _) = harness(Some(fake));
+        worker.player.set_mode(PlayerMode::Sequential);
+        worker.handle(Command::Search { query: "q".into() });
+        worker.handle(Command::PlayFrom {
+            list: ListKind::Results,
+            index: 0,
+        });
+        let events = drain(&rx);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Notice {
+                    level: NoticeLevel::Warn,
+                    ..
+                }
+            )),
+            "坏在队首也得点名"
+        );
+        assert_eq!(worker.auto_skips, 1, "该把「往后试」的额度武装起来");
+        // 下一跳心跳替用户往后试:第二首该自己响起来,而不是等人回列表重新挑。
+        worker.tick();
+        let second = find(drain(&rx), is_playing).expect("该切到第二首");
+        assert_eq!(second.title, "短二");
+        assert_eq!(worker.auto_skips, 0);
+        assert!(worker.audio_on);
+    }
+
+    #[test]
+    fn a_broken_head_gives_up_on_the_budget_and_then_stays_put() {
+        // 整条队列都坏,而且坏在队首:额度用完必须认输,认输之后心跳不能再空转 ——
+        // 不然每一跳都去撞一遍网络,那句提示也能刷到无穷。
+        let count = MAX_AUTO_SKIP + 4;
+        let mut fake = Fake {
+            tracks: (0..count)
+                .map(|i| track(&format!("t{i}"), &format!("曲{i}")))
+                .collect(),
+            resolve_fail: (0..count).map(|i| format!("t{i}")).collect(),
+            ..Default::default()
+        };
+        for t in &mut fake.tracks {
+            t.duration_seconds = Some(0.05);
+        }
+        let (mut worker, rx, _, _) = harness(Some(fake));
+        worker.player.set_mode(PlayerMode::Sequential);
+        worker.handle(Command::Search { query: "q".into() });
+        worker.handle(Command::PlayFrom {
+            list: ListKind::Results,
+            index: 0,
+        });
+        drain(&rx);
+        let mut stopped = 0;
+        for _ in 0..MAX_AUTO_SKIP * 2 {
+            worker.tick();
+            stopped += drain(&rx)
+                .iter()
+                .filter(|e| matches!(e, Event::Stopped))
+                .count();
+        }
+        assert_eq!(stopped, 1, "认输只许说一次,之后心跳该彻底歇下来");
+        assert_eq!(worker.auto_skips, 0);
+    }
+
+    #[test]
+    fn a_broken_queue_parks_once_the_skip_budget_is_spent() {
+        // 头一首能播,后面全坏:连着跳满预算才许停车。预算没用完就停车等于把
+        // 一整条队列判死;用完了还不认输,断网时心跳就会拿着队列一直空转。
+        let count = MAX_AUTO_SKIP + 2;
+        let mut fake = Fake {
+            tracks: (0..count)
+                .map(|i| track(&format!("t{i}"), &format!("曲{i}")))
+                .collect(),
+            resolve_fail: (1..count).map(|i| format!("t{i}")).collect(),
+            ..Default::default()
+        };
+        for t in &mut fake.tracks {
+            t.duration_seconds = Some(0.05);
+        }
+        let (mut worker, rx, _, _) = harness(Some(fake));
+        worker.player.set_mode(PlayerMode::Sequential);
+        worker.handle(Command::Search { query: "q".into() });
+        worker.handle(Command::PlayFrom {
+            list: ListKind::Results,
+            index: 0,
+        });
+        drain(&rx);
+        std::thread::sleep(Duration::from_millis(150));
+        for _ in 1..MAX_AUTO_SKIP {
+            worker.tick();
+            let events = drain(&rx);
+            assert!(
+                !events.iter().any(|e| matches!(e, Event::Stopped)),
+                "预算没用完就不许停车"
+            );
+        }
+        worker.tick();
+        let events = drain(&rx);
+        assert!(
+            events.iter().any(|e| matches!(e, Event::Stopped)),
+            "连着 {} 首都放不出来就该认输",
+            MAX_AUTO_SKIP
+        );
+        assert!(worker.player.now_playing().is_none());
+        assert_eq!(worker.auto_skips, 0, "认输以后计数归零");
+    }
+
+    #[test]
+    fn the_end_of_a_sequential_queue_says_so() {
+        let mut fake = Fake {
+            tracks: vec![track("1", "短一"), track("2", "短二")],
+            ..Default::default()
+        };
+        for t in &mut fake.tracks {
+            t.duration_seconds = Some(0.05);
+        }
+        let (mut worker, rx, _, _) = harness(Some(fake));
+        worker.player.set_mode(PlayerMode::Sequential);
+        worker.handle(Command::Search { query: "q".into() });
+        worker.handle(Command::PlayFrom {
+            list: ListKind::Results,
+            index: 1,
+        });
+        drain(&rx);
+        std::thread::sleep(Duration::from_millis(150));
+        worker.tick();
+        let events = drain(&rx);
+        assert!(
+            events.iter().any(|e| matches!(e, Event::Stopped)),
+            "放到队尾就该停下"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Notice {
+                level: NoticeLevel::Info,
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -4006,6 +4316,7 @@ mod tests {
             resume: None,
             dirty_prefs: false,
             saved_secs: 0,
+            auto_skips: 0,
             cmd: cmd_rx,
             tx: ev_tx,
         };

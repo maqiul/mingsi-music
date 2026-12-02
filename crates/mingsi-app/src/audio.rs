@@ -58,6 +58,10 @@ const MAX_BODY: u64 = 96 * 1024 * 1024;
 const MAX_FETCH_RETRY: usize = 2;
 /// 一首歌从派单到音频真的开始吐样本,超过这个点就当它没起来(退回墙钟)。
 const START_DEADLINE: Duration = Duration::from_secs(30);
+/// 解码已经收尾、样本环却迟迟排不空时,多给的宽限。环那头不再来取样本(设备被抢、
+/// 流被系统掐掉)就会撞到这个僵局:环里永远压着最后一秒半,「放完了」这件事就死锁在
+/// 那儿,于是这一首之后整条队列都不再往下走。真在出声的音频走不到这个点。
+const DRAIN_GRACE: Duration = Duration::from_secs(3);
 
 /// 取一段字节。抽成 trait 是为了让分块逻辑能离线单测 —— 否则每个断言都得连一次网。
 /// `Sync + 'static` 都是解码器要的:rodio 在建 seekable 解码器时会把 reader 往跨线程的界上提。
@@ -551,6 +555,9 @@ impl Ring {
 struct Stream {
     ring: Ring,
     ended: bool,
+    /// `ended` 是多久以前的事。只用来给 [`Shared::drained`] 算宽限期,
+    /// 所以必须在每一处置 `ended` 的地方同时刷新,否则宽限会说谎。
+    ended_at: Option<Instant>,
 }
 
 /// 取帧的三种结论。
@@ -607,6 +614,7 @@ impl Shared {
                 stream: Mutex::new(Stream {
                     ring: Ring::new(ch),
                     ended: false,
+                    ended_at: None,
                 }),
                 seeks: tx,
                 pending: Mutex::new(0.0),
@@ -645,7 +653,15 @@ impl Shared {
 
     fn give_up(&self) {
         self.failed.store(true, Ordering::Release);
-        self.stream().ended = true;
+        self.mark_ended();
+    }
+
+    /// 宣告「后面不会再有样本了」。每一处走到末尾的都要走这里,不直接改 `ended`:
+    /// 宽限期是跟着这个时刻算的,漏记一次就等于那一首永不判完。
+    fn mark_ended(&self) {
+        let mut stream = self.stream();
+        stream.ended = true;
+        stream.ended_at = Some(Instant::now());
     }
 
     fn mark_appended(&self) {
@@ -699,7 +715,14 @@ impl Shared {
 
     /// 收到一个 seek 目标后的收尾:旧样本作废、位置钉过去、末尾标记撤回(否则源会被判已结束)。
     fn land_seek(&self, secs: f64) {
-        self.stream().ring.clear();
+        {
+            let mut stream = self.stream();
+            stream.ring.clear();
+            // 撤回得真撤:解码器刚 `try_seek` 成功,后面还有样本要来。只清环不清标记,
+            // 一个已经走完的流被拖回来仍然判「已结束」,进度条就会卡在末尾不动。
+            stream.ended = false;
+            stream.ended_at = None;
+        }
         self.reposition(secs);
     }
 
@@ -726,9 +749,21 @@ impl Shared {
     }
 
     /// 解码收尾且环已排空 —— 这首真的放完了。
+    ///
+    /// 环一直排不空就是那头没人取样本了,不能干等:过了按采样率折算的耐心再多加
+    /// [`DRAIN_GRACE`],就当它放完了。否则这一首之后的每一首都不会再开始。
     fn drained(&self) -> bool {
         let stream = self.stream();
-        stream.ended && stream.ring.frames == 0
+        if !stream.ended {
+            return false;
+        }
+        if stream.ring.frames == 0 {
+            return true;
+        }
+        // 不能拿一个固定秒数去判:低频的流能把环压到八秒以上,那样判就是生生把歌截断。
+        let hold = stream.ring.frames as f64 / self.rate() as f64;
+        let patience = DRAIN_GRACE + Duration::from_secs_f64(hold.max(0.0));
+        stream.ended_at.is_some_and(|at| at.elapsed() >= patience)
     }
 }
 
@@ -839,7 +874,7 @@ fn run_track(
     }
     shared.mark_dead();
     // 线程走了但环里可能还剩最后一秒:让 source 把它发完再收尾,别切歌切得戛然而止。
-    shared.stream().ended = true;
+    shared.mark_ended();
 }
 
 fn serve(
@@ -905,7 +940,7 @@ fn serve(
                 break; // 环满了:留给回调腾空间,这一帧不解,免得丢
             }
             if !pull_frame(&mut decoder, &mut frame) {
-                shared.stream().ended = true;
+                shared.mark_ended();
                 return Ok(());
             }
             shared.stream().ring.push_frame(&frame);
@@ -1349,6 +1384,38 @@ mod tests {
         assert_eq!(source.next(), Some(0.2));
         assert_eq!(source.next(), None, "收尾之后交给 rodio 摘掉");
         assert!(shared.drained());
+    }
+
+    #[test]
+    fn a_stalled_ring_still_counts_as_finished_after_the_grace() {
+        // 那头不再来取样本(设备被抢、流被系统掐掉):环里的货清不掉,
+        // 但绝不能因此永远不判完 —— 那一首之后整条队列都会卡死在这儿。
+        let shared = fresh();
+        {
+            let mut stream = shared.stream();
+            stream.ring.push_frame(&[0.0, 0.0]);
+            stream.ended = true;
+            stream.ended_at = Some(Instant::now());
+        }
+        assert!(!shared.drained(), "刚收尾还在排空,不该抢跑");
+        {
+            let mut stream = shared.stream();
+            // 环里一帧 = 1/1000 秒(`fresh` 把采样率钉在 1000)。过完宽限再加这点账。
+            stream.ended_at = Some(Instant::now() - DRAIN_GRACE - Duration::from_millis(2));
+        }
+        assert!(shared.drained(), "宽限期都过了,不能还等一个不来取的读者");
+    }
+
+    #[test]
+    fn a_landed_seek_voids_the_end_mark() {
+        // 文档早就承诺「末尾标记撤回」,代码得真做到:一个走完的流被拖回来仍然判
+        // 「已结束」的话,进度条就会卡在末尾一动不动。
+        let shared = fresh();
+        shared.mark_ended();
+        assert!(shared.drained(), "环空且已收尾,就是放完了");
+        shared.land_seek(12.0);
+        assert!(!shared.stream().ended, "末尾标记得真撤回");
+        assert!(!shared.drained(), "seek 回去以后还有样本要来,不能判已结束");
     }
 
     #[test]

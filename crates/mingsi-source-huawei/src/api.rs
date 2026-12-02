@@ -363,6 +363,10 @@ impl HuaweiApi {
             "contentType": "1",
             "qualityType": quality_type(quality),
         });
+        // 这一问带着 token,却不走 `music_post`,所以静默续期那一步原先被整段跳过。
+        // token 到期后 `store.token()` 照样原样发出去(它不看过期与否),而平台对这张死
+        // token 回的是业务码而不是 401 —— 只听放歌、不翻账号页的用法永远等不到有人换一张。
+        self.ensure_fresh();
         let resp = self
             .http
             .post_json(&self.url(FILE_PATH), &body, self.token().as_deref())?;
@@ -379,6 +383,8 @@ impl HuaweiApi {
             "contentType": "1",
             "qualityType": "1",
         });
+        // 与 `song_url` 同一端点、同一个理由:看一眼该不该悄悄换一张 token。
+        self.ensure_fresh();
         let resp = self
             .http
             .post_json(&self.url(FILE_PATH), &body, self.token().as_deref())?;
