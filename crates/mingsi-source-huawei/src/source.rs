@@ -400,14 +400,16 @@ impl Source for HuaweiSource {
                     self.store().mark_verified();
                     AuthState::SignedIn
                 }
-                // 平台当面说这份凭据不行:判过期,界面该催一次重登。
+                // 平台当面说这份凭据不行(401/403):判过期,界面该催一次重登。
                 Err(SourceError::Login(_)) => AuthState::Expired,
-                // 答了话却没让过(业务码不对、响应不像话):这份凭据没能读到账号数据,
-                // 再顶「已登录」就是骗人;可也说不准是不是限流之类,所以只降到「未知」,
-                // 把真正的码留在日志里供人回溯。
+                // 答了话却没让过(业务码不对、响应不像话):说不准是限流、灰度还是这一问
+                // 本身不合,拿它断言凭据死了,就过头了。真机里见过一份确定有效的会话:开机头
+                // 两问都吃 990000,隔几百毫秒界面自己发的同一问却读出了 12 条歌单。所以
+                // 这类回话只当没探着,沿用本机那份判断——真要是凭据死了,401 会把快照
+                // 当场改成过期,不需要靠业务码去猜。真正的码留在日志里供人回溯。
                 Err(SourceError::Other(msg)) | Err(SourceError::Protocol(msg)) => {
                     self.host_log("warn", &format!("auth.verify 被业务侧挡回: {msg}"));
-                    AuthState::Unknown
+                    self.local_state()
                 }
                 // 断网、超时、限流这些什么也没说明:沿用本机那份判断,不拿一次抖动改口。
                 Err(_) => self.local_state(),
@@ -1263,7 +1265,8 @@ mod tests {
         );
         assert!(flaky.store().token().is_some());
 
-        // 平台答了话却没让过(业务码不对):再顶「已登录」就是骗人,降到未知并留住凭据。
+        // 平台答了话却没让过(业务码不对):不能拿它断言凭据死了。真机里有效会话也会
+        // 在开机头几问碰上 990000,所以这一路只当没探着,本机判断与凭据都不动。
         let refused = signed_source(vec![(
             FAVORITE_ALL_PATH,
             json!({ "result": { "resultCode": "100001" } }),
@@ -1271,10 +1274,14 @@ mod tests {
         let status = refused.auth_verify().unwrap();
         assert_eq!(
             status.state,
-            AuthState::Unknown,
-            "被业务侧挡回就不能再说已登录"
+            AuthState::SignedIn,
+            "业务码挡回不等于凭据失效,不该把界面改成「未知」"
         );
-        assert!(refused.store().token().is_some());
+        assert!(refused.store().token().is_some(), "被挡回也不该丢凭据");
+        assert!(
+            refused.store().verified_at().is_none(),
+            "没让过就不能算验成"
+        );
 
         // 无会话时不必联网。
         let fresh = source_with(posts);
