@@ -31,11 +31,18 @@ done
 
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
-app="$stage/mingsi-music.app"
+# 挂载点的根目录必须装着 .app 本身:hdiutil 的 -srcfolder 给的是某个文件夹时,
+# 挂载出来的根摊开的是它的「内容」而不是它自己,直接指 .app 会让人 Mount 完
+# 只看见 Contents/。所以先铺一个 dmg 根,把应用包放进去,再补一个指向本机「应用程序」
+# 的软链,让拖拽安装这一步在窗口里就能完成。
+dmgroot="$stage/dmg"
+mkdir -p "$dmgroot"
+app="$dmgroot/mingsi-music.app"
 macos="$app/Contents/MacOS"
 res="$app/Contents/Resources"
 plugin="$res/plugins/huawei"
 mkdir -p "$macos" "$plugin/bin" "$res/docs"
+ln -s /Applications "$dmgroot/Applications"
 
 install -m 0755 "$rel/mingsi-app" "$macos/mingsi-app"
 install -m 0755 "$rel/mingsi-source-huawei" "$plugin/bin/mingsi-source-huawei"
@@ -96,5 +103,5 @@ codesign --force --deep --sign - "$app" 2>/dev/null || true
 
 mkdir -p "$dist"
 rm -f "$out"
-hdiutil create -quiet -volname "mingsi-music $ver" -srcfolder "$app" -ov -format UDZO "$out"
+hdiutil create -quiet -volname "mingsi-music $ver" -srcfolder "$dmgroot" -ov -format UDZO "$out"
 echo "dmg=$out"

@@ -41,6 +41,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # Windows runner 的镜像里没有 NSIS,不装的话 package-windows.ps1 会
+      # 只打一句 warning 就跳过 setup.exe——产物表上看着「成功」,实际少一个安装包。
+      - name: 安装 NSIS(Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install nsis --no-progress -y
+
       - name: 构建 release 二进制
         run: cargo build --release --workspace
 
@@ -56,6 +63,18 @@ jobs:
       - name: 打包(macOS)
         if: runner.os == 'macOS'
         run: bash packaging/package-macos.sh
+
+      # 少一个包不如当场构建失败:默默发一个没有安装程序的 Release,事后更难查。
+      - name: 产物自检
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Windows) ls dist/*-win64-setup.exe dist/*-win64-portable.zip dist/huawei-*-windows-x64.zip ;;
+            Linux)   ls dist/mingsi-music_*.deb ;;
+            macOS)   ls dist/mingsi-music-*-macos-*.dmg ;;
+            *)       echo "unknown runner: $RUNNER_OS" >&2; exit 1 ;;
+          esac
 
       # 三个 runner 各写一份 SHA256SUMS-<OS>.txt,合并留到 release 任务里做:
       # 同名文件在 download-artifact 合并时会互相覆盖。
