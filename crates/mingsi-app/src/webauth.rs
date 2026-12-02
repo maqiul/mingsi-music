@@ -722,13 +722,27 @@ pub(crate) mod tests {
 
     #[test]
     fn browser_lookup_prefers_env_then_installed_roots_then_path() {
+        // PATH 的分隔符跟着平台走:实现里 Windows 认 ';',其余认 ':'。
+        // 两个目录名也分开给,免得在 Unix 上把 "C:/tools;C:/other" 当成一个破目录。
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let last_dir = if cfg!(windows) {
+            "C:/other"
+        } else {
+            "/opt/other"
+        };
+        let first_dir = if cfg!(windows) {
+            "C:/tools"
+        } else {
+            "/opt/tools"
+        };
+        let path = format!("{first_dir}{sep}{last_dir}");
         let c = browser_candidates(
             Some("D:/portable/msedge.exe"),
             &[
                 Path::new("C:/Program Files"),
                 Path::new("C:/Users/u/AppData/Local"),
             ],
-            Some("C:/tools;C:/other"),
+            Some(&path),
         );
         assert_eq!(
             c[0],
@@ -749,8 +763,8 @@ pub(crate) mod tests {
             "三个安装根都要扫到"
         );
         assert_eq!(
-            c.last().map(|p| p.parent().unwrap()),
-            Some(Path::new("C:/other")),
+            c.last().and_then(|p| p.parent()),
+            Some(Path::new(last_dir)),
             "PATH 排在最后"
         );
     }
@@ -763,11 +777,14 @@ pub(crate) mod tests {
 
     #[test]
     fn path_lookup_skips_empty_entries_and_keeps_name_order() {
-        let c = look_path(Some("A;;B"), &["msedge.exe", "chrome.exe"]);
+        // 名字不带后缀:加不加 .exe 由 path_names() 决定,这个函数只负责拆项与拼接。
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let input = format!("A{sep}{sep}B");
+        let c = look_path(Some(&input), &["msedge", "chrome"]);
         assert_eq!(c.len(), 4, "两个空项之间不该产出候选");
-        assert_eq!(c[0], PathBuf::from("A").join("msedge.exe"));
-        assert_eq!(c[1], PathBuf::from("B").join("msedge.exe"));
-        assert!(look_path(None, &["chrome.exe"]).is_empty());
+        assert_eq!(c[0], PathBuf::from("A").join("msedge"));
+        assert_eq!(c[1], PathBuf::from("B").join("msedge"));
+        assert!(look_path(None, &["chrome"]).is_empty());
     }
 
     #[test]
