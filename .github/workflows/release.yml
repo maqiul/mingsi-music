@@ -126,6 +126,10 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
+          # 这一行 --repo 省不得:gh 不带仓库参数时是去当前目录的 git remote 里认仓库,而本
+          # job 只下载 artifact、不 checkout 代码,工作目录里压根没有 .git——于是三平台构建
+          # 全绿、产物齐备,发版却报「failed to run git: not a git repository」。
           gh release create "$tag" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
             --title "mingsi-music $tag" \
             --notes "三平台安装包由 GitHub Actions 构建,均未签名;校验和见 SHA256SUMS.txt。使用边界见 docs/DISCLAIMER.md。"
