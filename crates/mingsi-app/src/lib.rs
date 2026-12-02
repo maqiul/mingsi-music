@@ -19,6 +19,8 @@
 //! - [`plugins`] —— 按 `source.json` 布局发现插件目录,并留出开发期直接指向
 //!   `target/debug` 里二进制名的兜底。
 //! - [`ui`] —— gpui 根视图。只读 [`state`]、只发 [`events::Command`],不碰任何机制。
+//! - [`tray`] —— 系统托盘。窗口被收起来之后进程还得留在桌面上,于是它握着根视图的
+//!   强引用,并把托盘上的点击翻译成指令与一次重开。
 //! - [`appearance`] —— 品牌主色与深浅两套形态的切换、落盘。界面各处只读语义令牌,不写色值。
 //! - [`session`] —— 播放会话的落盘形状(音量、模式、音质、上次那一秒)。键名只在这儿定义一次。
 //! - [`cache`] —— 磁盘缓存底座:带签名的 URL 怎么算出一个不随签名变的稳定键、目录怎么压回体积预算。
@@ -38,5 +40,6 @@ pub mod plugins;
 pub mod session;
 pub mod sink;
 pub mod state;
+pub mod tray;
 pub mod ui;
 pub mod webauth;

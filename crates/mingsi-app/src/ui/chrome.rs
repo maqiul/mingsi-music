@@ -50,9 +50,15 @@ impl Shell {
         // 万一以后还要往这一行里塞可点击的东西,记得走 `.extra()` 而不是
         // `.icon_element()` —— 后者也落在 Drag 区内但库里没给它挖 no-drag 洞,
         // 点击会被 Windows 的 HTCAPTION 吞掉,变成「按了只拖动窗口」。
+        // 关闭键不直接拆窗口:先问一句「收进托盘还是退出」,见 [`Shell::ask_close`]。
+        // 句柄得先取出来交给闭包握着:回调真正发生时,手里只有 `App`,没有 `Context`。
+        let asker = cx.entity();
         TitleBar::new("")
             .id("shell-title-bar")
             .height(px(TITLE_BAR))
+            .on_close(move |_, cx| {
+                asker.update(cx, |this, cx| this.ask_close(cx));
+            })
             .window_icons(|kind, group| match kind {
                 WindowIconKind::Minimize => win_glyph(Glyph::WinMin, group, false),
                 WindowIconKind::Maximize => win_glyph(Glyph::WinMax, group, false),

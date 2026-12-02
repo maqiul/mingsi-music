@@ -125,7 +125,8 @@ impl Render for Shell {
             // 浮层得排在根视图最后一个子元素、滚动容器之外,否则会被裁剪或盖不住内容。
             .child(self.login_modal(cx))
             .child(self.name_modal(cx))
-            .child(self.delete_modal(cx));
+            .child(self.delete_modal(cx))
+            .child(self.close_modal(cx));
         root.child(self.toast.clone())
     }
 }
@@ -183,6 +184,7 @@ impl Shell {
             picker_row: None,
             naming: None,
             confirm_del: None,
+            closing: false,
             name_input,
             queue_open: false,
             player_page: false,
@@ -349,6 +351,19 @@ impl Shell {
                 cx,
             );
         }
+    }
+
+    /// 托盘菜单交回来的播放控制。窗口已经收起来了也照样得能切歌:根视图与引擎都还活着。
+    /// 走 `send` 而不是 `engine.send`,是为了塞不进队列时那句「引擎正忙」的提示。
+    pub fn tray_command(&mut self, cmd: Command, cx: &mut Context<Self>) {
+        self.send(cmd, cx);
+    }
+
+    /// 退出前的收尾。收引擎必须赶在拆窗口之前:窗口一没,Shell 的 pump 就再不会跑,
+    /// 而插件子进程要靠工作线程退出时那一次 `shutdown` 带走。重复调用安全。
+    pub fn prepare_exit(&mut self) {
+        self.closing = false;
+        self.engine.stop();
     }
 
     /// 用户交回回调 URL(空串表示放弃)。引擎那边正阻塞等这一条。

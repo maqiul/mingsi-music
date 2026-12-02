@@ -24,12 +24,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::Receiver;
 use gpui::{
-    App, Bounds, Entity, FocusHandle, ScrollHandle, Task, WindowBounds, WindowHandle, point, px,
-    size,
+    App, Bounds, Entity, FocusHandle, ScrollHandle, Task, WindowBounds, WindowHandle,
+    WindowOptions, point, px, size,
 };
 use gpui_widgets::{SearchInput, TextInput, ToastHost};
 
-use crate::appearance::{LyricSpot, Prefs, WindowFrame};
+use crate::appearance::{APP_NAME, LyricSpot, Prefs, WindowFrame};
 use crate::engine::EngineHandle;
 use crate::events::{Event, ListKind};
 use crate::host::AppHost;
@@ -194,6 +194,25 @@ pub fn main_window_bounds(frame: Option<WindowFrame>, cx: &App) -> WindowBounds 
     }
 }
 
+/// 主窗口开起来该是什么样子。首次开窗与「从托盘里重开」共用这一条:两处各写一份
+/// 标题栏与节流设置,迟早分叉。
+pub fn main_window_options(frame: Option<WindowFrame>, cx: &App) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(main_window_bounds(frame, cx)),
+        // 关掉平台那道默认节流:窗口不被认为在前台时,它把帧钉到 33ms(约 30fps)。
+        // 对播放器模式这一刀是错的 —— 歌词是连续位移,30fps 一眼就是一顿一顿。
+        // 真机取数:四分半里有四分落在 28-42ms 一档,而绘制本身不花钱。
+        // 节奏改由应用自己拿:只在开着播放页且正在出声时逐帧催,见 [`ANIM`] 与 `Shell::lyric_hot`;
+        // 窗口一最小化平台就不再要帧,那条路自然不转。
+        // 省电那一档(low_power_frame_interval)与高温那一档留着不动。
+        inactive_frame_interval: None,
+        // 系统标题栏在深色主题下仍然是浅的,整块顶部会割裂。这里隐掉它,
+        // 由 `ui` 里的 TitleBar 自绘;拖拽、双击最大化、贴靠布局仍然归系统管,
+        // 靠的是命中测试区域(WindowControlArea),不是自己写的拖动逻辑。
+        ..gpui_widgets::transparent_titlebar_options(APP_NAME)
+    }
+}
+
 /// 这个左上角还能不能在任何一块屏幕上摸到东西。两边各留 60×30 的余量:
 /// 只剩一个边框在外面,窗口既拖不动也点不着,与丢了没区别。
 pub(super) fn visible_at(x: f32, y: f32, cx: &App) -> bool {
@@ -285,6 +304,9 @@ pub struct Shell {
     naming: Option<Naming>,
     /// 删单确认弹窗。存 `id + 名字`:确认框里得把名字写给用户看。
     confirm_del: Option<(i64, String)>,
+    /// 「关闭时要不要问一句」那个弹窗是否开着。只在托盘真的建起来时才会开,
+    /// 没托盘时问「收进哪儿」是句空话,见 `Shell::ask_close`。
+    closing: bool,
     /// 歌单名输入框。新建与改名共用一个实体 —— 两者本来就不会同时开着。
     name_input: Entity<TextInput>,
     /// 右侧「播放列表」抽屉是否展开。`Drawer` 是值组件,开关状态只能由宿主记。
@@ -347,6 +369,7 @@ mod account;
 mod browse;
 mod buttons;
 mod chrome;
+mod close;
 mod cover;
 mod discover;
 mod icons;

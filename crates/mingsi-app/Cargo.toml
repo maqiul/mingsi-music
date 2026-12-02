@@ -32,6 +32,10 @@ gpui = { workspace = true }
 gpui_platform = { workspace = true }
 gpui-widgets = { workspace = true }
 tungstenite = { workspace = true }
+# 系统托盘。三平台都要,所以把默认特性剔掉只留 `ksni`:Linux 走纯 Rust 的 D-Bus
+# 状态栏实现,不必在 CI 里装 gtk3 / appindicator / xdotool 那一串。菜单由它自带的
+# muda 画,事件只走进程级通道,见 crate::tray。
+tray-icon = { version = "0.25", default-features = false, features = ["ksni"] }
 # GPUI 的远程图片加载器需要 HttpClient;复用华为插件同款 minreq + 系统 TLS。
 minreq = { version = "2", default-features = false, features = ["https-native"] }
 # 真实音频输出:cpal 拿到设备、symphonia 解码。只开播放与解码用得上的档:

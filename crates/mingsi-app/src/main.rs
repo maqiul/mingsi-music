@@ -1,7 +1,8 @@
-//! mingsi-app 入口:定位插件 → 起引擎线程 → 开一个 gpui 窗口。
+//! mingsi-app 入口:定位插件 → 起引擎线程 → 开一个 gpui 窗口 → 把窗口交给托盘。
 //!
 //! 这里只做进程级的决定(命令行、数据目录、退出码),一行业务逻辑都不放:窗口里的
-//! 一切都在 [`mingsi_app::ui::Shell`],播放与插件在 [`mingsi_app::engine`]。
+//! 一切都在 [`mingsi_app::ui::Shell`],播放与插件在 [`mingsi_app::engine`],
+//! 收进托盘与唤醒在 [`mingsi_app::tray`]。
 
 // 发行版按 GUI 子系统链接:双击桌面图标不该附带一个黑控制台。调试版留控制台,
 // 因为验收日志走 stderr,重定向到文件或直接在终端里看都依赖它。标准流被显式
@@ -16,10 +17,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
 
-use gpui::{App, AppContext, Result, WindowOptions, http_client};
+use gpui::{App, AppContext, Entity, QuitMode, Result, http_client};
 use mingsi_app::engine::{EngineConfig, EngineHandle};
-use mingsi_app::ui::{Shell, ShellConfig, main_window_bounds};
-use mingsi_app::{appearance, cache, plugins};
+use mingsi_app::ui::{self, Shell, ShellConfig};
+use mingsi_app::{appearance, cache, plugins, tray};
 
 /// 等用户完成 OAuth 授权的上限。宿主侧的阻塞窗口也用它。
 const LOGIN_WAIT: Duration = Duration::from_secs(300);
@@ -236,20 +237,22 @@ fn main() {
         }
     };
 
+    // 托盘与引擎线程共用同一个数据目录:前者重开窗口时要从那里读最新那个方框,
+    // 而 Shell 一直在把窗口位置量回同一个文件。先取出来,免得上面两处各搬一次 `args`。
+    let covers = args.data_dir.join(cache::COVER_DIR);
+    let data_dir = args.data_dir;
     gpui_platform::application()
-        .with_http_client(Arc::new(MinreqHttpClient {
-            covers: args.data_dir.join(cache::COVER_DIR),
-        }))
+        .with_http_client(Arc::new(MinreqHttpClient { covers }))
         .run(|cx: &mut App| {
             // 输入框的 Ctrl+A/C/V、方向键等快捷键必须注册一次,否则能打字但编辑键全废。
             gpui_widgets::text_input::bind_keys(cx);
 
             // 配色要先打到主题上再开窗:晚一步,首帧就是控件库默认的浅蓝。
-            let prefs = appearance::load_prefs(&args.data_dir);
+            let prefs = appearance::load_prefs(&data_dir);
             appearance::apply(prefs.dark);
 
             let cfg = EngineConfig {
-                data_dir: args.data_dir.clone(),
+                data_dir: data_dir.clone(),
                 plugin: located,
                 login_wait: LOGIN_WAIT,
             };
@@ -257,41 +260,38 @@ fn main() {
             let (engine, events) = EngineHandle::start(cfg);
             let host = engine.host().clone();
 
-            // 三段式布局加上歌词面板,1060 宽已经偏挤;再窄就该把歌词隐掉而不是挤扁列表。
             // 记过位置就回到上次那一格,没记过或那块屏幕已经不在了才居中。
             // 读 `.window` 必须赶在 `prefs` 被 `ShellConfig` 端走之前。
-            let window_bounds = main_window_bounds(prefs.window, cx);
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(window_bounds),
-                    // 关掉平台那道默认节流:窗口不被认为在前台时,它把帧钉到 33ms(约 30fps)。
-                    // 对播放器模式这一刀是错的 —— 歌词是连续位移,30fps 一眼就是一顿一顿。
-                    // 真机取数:四分半里有四分落在 28-42ms 一档,而绘制本身不花钱。
-                    // 节奏改由应用自己拿:只在开着播放页且正在出声时逐帧催,见 ui::ANIM
-                    // 与 Shell::lyric_hot;窗口一最小化平台就不再要帧,那条路自然不转。
-                    // 省电那一档(low_power_frame_interval)与高温那一档留着不动。
-                    inactive_frame_interval: None,
-                    // 系统标题栏在深色主题下仍然是浅的,整块顶部会割裂。这里隐掉它,
-                    // 由 `ui` 里的 TitleBar 自绘;拖拽、双击最大化、贴靠布局仍然归系统管,
-                    // 靠的是命中测试区域(WindowControlArea),不是自己写的拖动逻辑。
-                    ..gpui_widgets::transparent_titlebar_options(appearance::APP_NAME)
-                },
-                |_, cx| {
-                    cx.new(|cx| {
+            let frame = prefs.window;
+            // 根视图的强引用要带出去交给托盘:窗口一被收掉,默认再没人攥着它,
+            // 于是引擎、事件通道与两条 pump 会跟着窗口一起散掉,歌就停在那一刻。
+            let mut root: Option<Entity<Shell>> = None;
+            // 方框先算再交出去:`main_window_options` 还要读一次 `cx` 里的屏幕列表。
+            let options = ui::main_window_options(frame, cx);
+            let main = cx
+                .open_window(options, |_, cx| {
+                    let shell = cx.new(|cx| {
                         Shell::new(
                             engine,
                             events,
                             host,
                             ShellConfig {
-                                data_dir: args.data_dir,
+                                data_dir: data_dir.clone(),
                                 prefs,
                             },
                             cx,
                         )
-                    })
-                },
-            )
-            .expect("开窗口失败");
+                    });
+                    root = Some(shell.clone());
+                    shell
+                })
+                .expect("开窗口失败");
+            // 图标真的建起来了才改退出方式:没有托盘还把进程留在后台,
+            // 就是一个既看不见窗口、又点不着图标的应用。
+            let ready = root.is_some_and(|shell| tray::attach(cx, shell, main, data_dir));
+            if ready {
+                cx.set_quit_mode(QuitMode::Explicit);
+            }
             cx.activate(true);
         });
 }

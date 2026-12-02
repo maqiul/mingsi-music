@@ -20,6 +20,9 @@ const SIZES: [u32; 10] = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256];
 const BASE: u32 = 1024;
 /// 方块边长占画布的比例。留一圈透明边,贴到任务栏上才不会顶格。
 const SIDE: f32 = 0.78;
+/// 托盘那一档的边长。系统通知区的格子普遍是 16–24 物理像素,取 32 是给高分屏留余地;
+/// 而图标外圈本来就有透明边,缩下去不会糊成一团。
+const TRAY_PX: u32 = 32;
 /// 方块圆角占边长的比例。
 const CORNER: f32 = 0.22;
 /// 三根竖条的高,占边长。中间那根最高,读出来是一段声波,而不是一排等高的栅栏。
@@ -46,6 +49,15 @@ fn main() {
             .save(out.join(format!("mingsi-{size}.png")))
             .expect("写 PNG 失败");
     }
+
+    // 托盘图标吃的是原始 RGBA(不是 PNG、也不是 .ico),而三平台都要它,
+    // 所以同样写在 windows 分支之前。尺寸钉在文件名里,`src/tray.rs` 那边同步认它。
+    let tray = scale(&base, TRAY_PX);
+    std::fs::write(
+        out.join(format!("mingsi-tray-{TRAY_PX}.rgba")),
+        tray.as_raw(),
+    )
+    .expect("写托盘图标失败");
 
     // 非 Windows 没有资源文件这回事;交叉编译到别的平台时也不该硬要 rc.exe。
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
