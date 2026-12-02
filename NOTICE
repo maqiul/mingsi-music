@@ -1,0 +1,26 @@
+明思音乐 · mingsi-music
+Copyright (C) 2026 maqiu
+
+本程序是自由软件:你可以依照自由软件基金会发布的 GNU Affero 通用公共许可证的条款
+重新分发和/或修改它,许可证版本为第 3 版,或(由你选择)任何后续版本。
+
+分发本程序是希望它有用,但不附带任何担保;在没有默示的适销性或特定用途适用性
+担保的前提下提供。详见 GNU Affero 通用公共许可证。
+
+你应当已随本程序收到一份 GNU Affero 通用公共许可证副本;若未收到,
+见 <https://www.gnu.org/licenses/>。
+
+SPDX-License-Identifier: AGPL-3.0-only
+
+第三方归属与例外
+----------------
+- 界面图标取自 Lucide 图标集(ISC 许可),字形原文内嵌于
+  crates/mingsi-app/src/ui/icons.rs;版权与许可声明见 docs/icons.LICENSE.txt。
+- 应用与安装图标由构建脚本按几何绘制(品牌红圆角方块与三根声波条),属本项目原创,
+  不含第三方美术资产;绘制与缩放说明见 docs/icons.LICENSE.txt。
+- 运行时与构建期第三方依赖(gpui 系列、serde、minreq、rodio、symphonia、rusqlite 等)
+  按其各自许可证分发,声明见各依赖包内文件;本仓库不重新许可这些组件。
+- 本项目不包含任何第三方客户端源码;接口形态来自公开网络资料与本人账号的兼容性实验,
+  契约要点记录在 crates/mingsi-source-huawei/src/api.rs 与 auth.rs 的注释里。
+- 代码许可不代表获得任何平台的服务、接口、商标或音乐内容的许可;
+  详见 docs/DISCLAIMER.md。

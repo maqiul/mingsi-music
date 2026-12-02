@@ -1,0 +1,27 @@
+UI glyph artwork in crates/mingsi-app/src/ui/icons.rs is copied verbatim from the
+Lucide icon set (lucide.dev). Every entry keeps Lucide's canonical geometry: a 24x24
+viewport, stroke-width 2, round cap and round join, without the outer <svg> wrapper.
+Lucide attribution and ISC terms are retained below.
+
+The application and installer icon is not third-party artwork: crates/mingsi-app/build.rs
+draws it by geometry (a red rounded square with three white waveform bars), scales it
+down and embeds the resulting .ico as a Windows resource. The same build script also
+writes every scaled size out as a PNG under OUT_DIR; packaging/package-linux.sh turns
+those into hicolor icons for the .deb and packaging/package-macos.sh packs them into an
+.icns with iconutil. No third-party bitmap or vector asset is vendored for that mark.
+
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.

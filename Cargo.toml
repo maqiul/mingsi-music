@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = ["crates/mingsi-proto", "crates/mingsi-plugin", "crates/mingsi-library", "crates/mingsi-lyrics", "crates/mingsi-player", "crates/mingsi-source-huawei", "crates/mingsi-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# gpui-widgets 0.3 要求 1.89;应用层与机制层同仓,统一抬到 1.89。
+rust-version = "1.89"
+# 仓库整体采用 AGPL-3.0-only 单一许可:全文见 LICENSE,第三方归属见 NOTICE,
+# 使用边界与免责见 docs/DISCLAIMER.md。各子 crate 继承本行。
+license = "AGPL-3.0-only"
+authors = ["maqiu"]
+
+[workspace.dependencies]
+mingsi-proto = { path = "crates/mingsi-proto" }
+mingsi-plugin = { path = "crates/mingsi-plugin" }
+mingsi-lyrics = { path = "crates/mingsi-lyrics" }
+mingsi-library = { path = "crates/mingsi-library" }
+mingsi-player = { path = "crates/mingsi-player" }
+mingsi-source-huawei = { path = "crates/mingsi-source-huawei" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+crossbeam-channel = "0.5"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
+base64 = "0.22"
+rusqlite = { version = "0.32", features = ["bundled"] }
+# 托管浏览器登录用的同步 WebSocket 客户端(CDP)。只要明文 ws://127.0.0.1,所以把 TLS 关掉。
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+# 应用外壳:gpui-widgets 0.3 钉住 gpui-pre 0.3.14(库名仍为 gpui)。
+# 它与官方 gpui 0.2.2 不能混用,两个名字必须成对出现。
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
+gpui-widgets = "=0.3.3"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

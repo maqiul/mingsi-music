@@ -1,0 +1,30 @@
+[package]
+name = "mingsi-source-huawei"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "华为音乐音源插件:参照上游交付的 descriptor/source 身份,直连生产接口提供搜索 / 取流 / 歌词与登录/收藏/歌单"
+
+[lib]
+name = "mingsi_source_huawei"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mingsi-source-huawei"
+path = "src/main.rs"
+
+[dependencies]
+mingsi-proto = { workspace = true }
+mingsi-plugin = { workspace = true }
+mingsi-lyrics = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+# OAuth/PKCE(S256)与会话导出需要摘要和 base64;都是纯 Rust 小依赖。
+sha2 = { workspace = true }
+base64 = { workspace = true }
+# 生产域是 https,必须 TLS;Windows 上 native-tls 走 schannel(纯 Rust FFI,无额外 C 依赖)。
+minreq = { version = "2", default-features = false, features = ["https-native"] }

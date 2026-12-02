@@ -1,0 +1,19 @@
+# 行尾统一:仓库里的文本文件按 LF 存,Windows 专用脚本按 CRLF 检出。
+# shell 脚本混进 CRLF 会让 bash 把 \r 当成命令的一部分,报错还报得莫名其妙。
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.nsi text eol=crlf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 别对二进制内容做行尾转换,也别把它当文本 diff。
+*.ico binary
+*.icns binary
+*.png binary
+*.jpg binary
+*.exe binary
+*.zip binary
+*.deb binary
+*.dmg binary

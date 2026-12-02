@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "huawei",
+  "version": "0.1.0",
+  "builtin": true,
+  "entry": {
+    "darwin-arm64": "bin/mingsi-source-huawei",
+    "darwin-x64": "bin/mingsi-source-huawei",
+    "windows-x64": "bin/mingsi-source-huawei.exe",
+    "linux-x64": "bin/mingsi-source-huawei",
+    "linux-arm64": "bin/mingsi-source-huawei"
+  }
+}

@@ -1,0 +1,22 @@
+# 构建产物与本地一次性文件。仓库里只放源码、文档与打包脚本。
+
+# -- cargo --
+/target/
+**/*.rs.bk
+
+# -- 打包输出 --
+/dist/
+
+# -- 本地跑出来的日志、临时脚本与探针目录 --
+/*.log
+/*.ps1
+/*.cs
+/_tt_probe/
+/_ui-review/
+
+# -- 编辑器与系统 --
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+.DS_Store

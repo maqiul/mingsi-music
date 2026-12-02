@@ -1,0 +1,15 @@
+[package]
+name = "mingsi-player"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "播放编排层:把音源客户端、本机曲库的队列/收藏、歌词时间轴串成搜索→取流→播放的完整流程"
+
+[dependencies]
+mingsi-proto = { workspace = true }
+mingsi-plugin = { workspace = true }
+mingsi-library = { workspace = true }
+mingsi-lyrics = { workspace = true }
+thiserror = { workspace = true }

@@ -1,0 +1,11 @@
+[package]
+name = "mingsi-lyrics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "歌词内核:统一 LyricLine 上的时间轴查找(行级/字级)、LRC 解析与序列化、翻译/罗马音按时间对齐合并"
+
+[dependencies]
+mingsi-proto = { workspace = true }

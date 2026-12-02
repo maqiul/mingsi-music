@@ -1,0 +1,59 @@
+[package]
+name = "mingsi-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "聆听桌面应用:gpui 外壳 + 宿主服务(会话/登录窗口/日志) + 播放编排接线"
+
+[lib]
+name = "mingsi_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mingsi-app"
+path = "src/main.rs"
+
+[dependencies]
+mingsi-proto = { workspace = true }
+mingsi-plugin = { workspace = true }
+mingsi-library = { workspace = true }
+mingsi-lyrics = { workspace = true }
+mingsi-player = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+crossbeam-channel = { workspace = true }
+# 账号页要说清「有效期到哪一天,还剩几天」,得能把插件回的 RFC3339 折成本地日历日。
+chrono = { workspace = true }
+# gpui-pre 是 Zed GPUI 快照的第三方重发(库名仍是 gpui);gpui_platform 提供进程入口。
+gpui = { workspace = true }
+gpui_platform = { workspace = true }
+gpui-widgets = { workspace = true }
+tungstenite = { workspace = true }
+# GPUI 的远程图片加载器需要 HttpClient;复用华为插件同款 minreq + 系统 TLS。
+minreq = { version = "2", default-features = false, features = ["https-native"] }
+# 真实音频输出:cpal 拿到设备、symphonia 解码。只开播放与解码用得上的档:
+# 录音、噪声生成、重编码这些用不上,没必要把它们编进 exe。
+rodio = {
+    version = "0.23",
+    default-features = false,
+    features = [
+        "playback",
+        "dither",
+        "symphonia-mp3",
+        "symphonia-flac",
+        "symphonia-aac",
+        "symphonia-isomp4",
+        "symphonia-wav",
+        "symphonia-ogg",
+        "symphonia-vorbis",
+    ],
+}
+
+[build-dependencies]
+# 构建期把标记按几何画出来(品牌红圆角方块 + 三根白色声波条),缩放出各档尺寸编成 .ico 嵌进 exe:
+# image 负责逐像素绘制、预乘缩放与 ico 编码,embed-resource 负责调 rc.exe 链接资源。
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+embed-resource = "3"
