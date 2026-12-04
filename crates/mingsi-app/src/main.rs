@@ -248,8 +248,9 @@ fn main() {
             gpui_widgets::text_input::bind_keys(cx);
 
             // 配色要先打到主题上再开窗:晚一步,首帧就是控件库默认的浅蓝。
+            // 打的是整份偏好,主色/圆角/字号/动效四组一起走同一颗种子。
             let prefs = appearance::load_prefs(&data_dir);
-            appearance::apply(prefs.dark);
+            appearance::apply(&prefs);
 
             let cfg = EngineConfig {
                 data_dir: data_dir.clone(),

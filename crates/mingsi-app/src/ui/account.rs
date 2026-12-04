@@ -18,6 +18,7 @@ use super::cover::{cover_ink, cover_tint};
 use super::icons::{Glyph, glyph};
 use super::signals::member_note;
 use super::tone::muted_text;
+use super::{fs, rad};
 
 /// 登录态标签该配什么颜色的角标。过期与未知都得跳出来,不能跟「已登录」同色。
 pub fn auth_tag(state: AuthState) -> (&'static str, TagColor) {
@@ -50,26 +51,30 @@ pub(super) fn shows_menu(state: AuthState) -> bool {
     matches!(state, AuthState::SignedIn | AuthState::Expired)
 }
 
-/// 有效期那一行:把插件给的到期时刻说成「还剩几天」。
+/// 有效期那一行:把插件给的到期时刻说成「还能用多久」。
 ///
-/// 插件回的是 RFC3339(见音源 `status()`),读不出来就整行不占位 —— 拿「未知」占一格
-/// 不如不说,登录态本来就交给上面那颗角标说。到期日只算到日历天:用户要的是「还能用几天」,
-/// 不是小时数。
+/// 插件回的是 RFC3339(见音源 `status()`),读不出来就整行不占位——拿「未知」占一格
+/// 不如不说,登录态本来就交给上面那颗角标说。够一天才按日历天算;不足一天必须换成小时,
+/// 因为账号票实测只活一小时,把它说成「还剩 1 天」就是谎报。
 pub(super) fn expiry_note(expires_at: Option<&str>, now: DateTime<Local>) -> Option<String> {
     let at = DateTime::parse_from_rfc3339(expires_at?).ok()?;
     // 先折到与 `now` 同一时区再取日期:平台给的是 UTC,直接拿两边的日历日相减,
     // 下午四点以后就会把还剩 7 天说成 6 天。
     let at = at.with_timezone(now.offset());
-    let date = at.format("%Y-%m-%d").to_string();
-    let days = (at.date_naive() - now.date_naive()).num_days();
-    let note = if days > 0 {
-        format!("有效期至 {date},还剩 {days} 天")
-    } else if days == 0 {
-        format!("有效期至 {date},今天到期")
-    } else {
-        format!("已于 {date} 到期")
-    };
-    Some(note)
+    let left = at.signed_duration_since(now);
+    if left.num_seconds() <= 0 {
+        return Some(format!("已于 {} 到期", at.format("%Y-%m-%d")));
+    }
+    if left.num_days() < 1 {
+        // 只剩十几分钟也不能说「还剩 0 小时」:向上取到 1,那本来就是在说「快到了」。
+        let hours = left.num_hours().max(1);
+        return Some(format!("剩余有效期约 {hours} 小时"));
+    }
+    Some(format!(
+        "有效期至 {},还剩 {} 天",
+        at.format("%Y-%m-%d"),
+        left.num_days()
+    ))
 }
 
 /// 图片错误只分类,不把 GPUI 错误里的 URL、查询参数或响应正文带进日志。
@@ -107,7 +112,7 @@ impl Shell {
         // 头像:已登录且有昵称用昵称首字;没昵称就继续用通用人形,不拿「已登录」的「已」凑头像。
         let face = match (signed_in, named) {
             (true, Some(named)) => div()
-                .text_size(px(12.))
+                .text_size(fs(12.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(named.chars().next().unwrap_or('?').to_string())
                 .into_any_element(),
@@ -282,7 +287,7 @@ impl Shell {
                     .child(
                         div()
                             .p_3()
-                            .rounded(px(8.))
+                            .rounded(rad(8.))
                             .bg(theme::bg_layout())
                             .border_1()
                             .border_color(theme::border_secondary())

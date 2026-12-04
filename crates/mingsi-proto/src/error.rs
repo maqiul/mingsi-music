@@ -6,8 +6,9 @@ use crate::rpc::{ErrorKind, RpcError, RpcErrorCode};
 
 #[derive(Debug, Error)]
 pub enum SourceError {
-    /// 需要登录或登录已失效
-    #[error("需要登录")]
+    /// 需要登录或登录已失效。内层那句「为什么」(压根没登录过,还是平台判死了这张票)
+    /// 要随 Display 一起打出去,不能只留下一句「需要登录」。
+    #[error("需要登录: {0}")]
     Login(String),
     #[error("资源不存在")]
     NotFound(String),

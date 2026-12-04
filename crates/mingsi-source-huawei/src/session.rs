@@ -33,8 +33,12 @@ pub const ATTEMPT_LIFETIME_SECONDS: i64 = 600;
 /// 平台 `expireTime` 的形态:UTC 紧凑串,无分隔符也无时区标记(实测 `20261208073421`)。
 const EXPIRE_FORMAT: &str = "%Y%m%d%H%M%S";
 
-/// 离到期还剩多少秒就该去续期。卡到到期那一秒才动手,手上那一枪多半已经撞上 401 了。
-pub const RENEW_AHEAD_SECONDS: i64 = 3600;
+/// 音乐票的续期提前量:离它自己声称的到期还剩一小时就去重铸。
+/// 卡到最后一秒才动手,手上那一枪多半已经撞上 401 了。
+pub const MUSIC_RENEW_AHEAD_SECONDS: i64 = 3600;
+/// 账号票的续期提前量。这一张实测只活一小时,拿音乐票那一档去等它等于永远判「该续」,
+/// 而 `loginEx` 又换不来更长的账号票——白敲。所以短票单独一档小的。
+pub const ACCESS_RENEW_AHEAD_SECONDS: i64 = 600;
 
 /// 登录窗口允许导航的域名(超出即拒绝,防跳出钓鱼页)。
 pub const LOGIN_DOMAINS: &[&str] = &[
@@ -47,8 +51,9 @@ pub const LOGIN_DOMAINS: &[&str] = &[
 ];
 
 /// 音乐会话。`token` 是业务请求的凭据,`sns_user_id` 是账号内稳定标识,
-/// 剩下三样是为「到期不用重新登录」留的后路:账号令牌能拿 `refresh_token` 换新,
-/// 新的账号令牌又能去 `loginEx` 换一张音乐 token。缺了它们就只能退回浏览器重登一次。
+/// 剩下三样是为「到期不用重新登录」留的后路:账号票还活着时拿它去 `loginEx` 重铸一张音乐票,
+/// 账号票死了才轮到 `refresh_token`——可实测那一支平台硬要 `client_secret`,公开客户端没带着它,
+/// 真到那一步就只能退回浏览器重登一次。
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
@@ -61,9 +66,15 @@ pub struct Session {
     /// 账号 access_token,换音乐 token 的凭据。
     #[serde(default)]
     pub access_token: String,
-    /// 账号 refresh_token,音乐 token 死掉后唯一还能自救的东西。
+    /// 账号 `refresh_token`,音乐 token 死掉后唯一还能自救的东西。
     #[serde(default)]
     pub refresh_token: String,
+    /// 账号 `access_token` 自己的到期时刻(unix 秒)。0 = 当时平台没报,当作未知。
+    ///
+    /// 真正每小时走一次的是这一张:它一死,音乐会话 token 跟着作废,业务请求只返 990000,
+    /// 而 `expireTime` 那串七天后的时刻照不出这件事。
+    #[serde(default)]
+    pub access_expire_at: i64,
     /// `refresh_token` 自己的到期时刻(unix 秒)。0 = 平台没报,当作「不知道,先用着」。
     #[serde(default)]
     pub refresh_expire_at: i64,
@@ -93,30 +104,62 @@ impl Session {
             .map(|naive| naive.and_utc())
     }
 
-    /// 手上这份音乐 token 到期了没有。没有可用的到期时刻一律当作「还没到期」。
+    /// 手上这几张票有没有走到头。判的是最短的那一张:音乐票的 `expireTime` 写着七天,
+    /// 实际寿命却跟着账号票走——账号票一过,业务端点一律回 990000(实测)。
+    /// 只看音乐票那串会把人报成「已登录」,直到他按下播放键才发现听不动。
     pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
-        self.music_expires_at().is_some_and(|at| now >= at)
+        self.earliest_expiry().is_some_and(|at| now >= at)
     }
 
-    /// 离到期还剩几秒(可为负,表示已经过了多久)。平台没给到期时刻给 `None`。
+    /// 离真正失效还剩几秒(可为负,表示已经过了多久)。算的是两张票里短的那一张,
+    /// 都读不出期限给 `None`。
     pub fn seconds_left(&self, now: DateTime<Utc>) -> Option<i64> {
-        self.music_expires_at()
+        self.earliest_expiry()
             .map(|at| at.timestamp() - now.timestamp())
     }
 
-    /// 该不该现在就去做一次静默续期。
-    ///
-    /// 判据只有「剩下的时间进了提前量」这一条:平台没给到期时刻时不续。
-    /// 拿一个猜出来的期限去消耗 refresh_token,比多等一次 401 更糟。
+    /// 账号 `access_token` 的到期时刻。0 = 签发那次平台没报,当作未知。
+    pub fn account_expires_at(&self) -> Option<DateTime<Utc>> {
+        if self.access_expire_at == 0 {
+            None
+        } else {
+            DateTime::from_timestamp(self.access_expire_at, 0)
+        }
+    }
+
+    /// 手上这几张票最早到期的那一个时刻。账号 `access_token` 与音乐会话 token 谁短算谁,
+    /// 读不出来的那一张不参与。
+    pub fn earliest_expiry(&self) -> Option<DateTime<Utc>> {
+        let music = self.music_expires_at();
+        let account = self.account_expires_at();
+        match (music, account) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// 该不该现在就去做一次静默续期:任一张票进了**它自己那一档**提前量。两张都读不出期限时
+    /// 不续——拿猜出来的期限去消耗续期的本钱,比多等一次失败更糟。
     pub fn needs_renewal(&self, now: DateTime<Utc>) -> bool {
-        self.seconds_left(now)
-            .is_some_and(|left| left < RENEW_AHEAD_SECONDS)
+        let due = |expiry: Option<DateTime<Utc>>, ahead: i64| {
+            expiry.is_some_and(|at| at.timestamp() - now.timestamp() < ahead)
+        };
+        due(self.music_expires_at(), MUSIC_RENEW_AHEAD_SECONDS)
+            || due(self.account_expires_at(), ACCESS_RENEW_AHEAD_SECONDS)
     }
 
     /// 有没有续期的本钱:手里有 `refresh_token`,而且它自己还没到寿命。
     pub fn can_refresh(&self, now: DateTime<Utc>) -> bool {
         !self.refresh_token.is_empty()
             && (self.refresh_expire_at == 0 || now.timestamp() < self.refresh_expire_at)
+    }
+
+    /// 有没有自救的余地。比 `can_refresh` 宽:账号 `access_token` 还在手上时,再走一次
+    /// `loginEx` 就能重铸音乐票,根本不必去碰刷新那一支(而那一支本平台要 client_secret)。
+    pub fn can_renew(&self, now: DateTime<Utc>) -> bool {
+        !self.access_token.is_empty() || self.can_refresh(now)
     }
 
     /// 导出成宿主存储用的 base64 串。失败只可能是序列化问题,不携带凭据信息。
@@ -390,6 +433,125 @@ mod tests {
             s.can_refresh(now),
             "平台没报寿命就当还能用,让平台自己去判"
         );
+    }
+
+    /// 两张票各算各的寿命,谁短算谁。
+    #[test]
+    fn the_shorter_of_the_two_tickets_drives_renewal() {
+        let now = Utc::now();
+        let music_far = Session {
+            token: "t".into(),
+            sns_user_id: "u".into(),
+            expire_time: (now + chrono::Duration::days(6))
+                .format(EXPIRE_FORMAT)
+                .to_string(),
+            ..Default::default()
+        };
+        assert!(
+            !music_far.needs_renewal(now),
+            "只有音乐票时六天后到期,不必动"
+        );
+
+        // 账号票只剩五分钟:音乐票那六天一概不算数。
+        let account_soon = Session {
+            access_expire_at: now.timestamp() + 300,
+            ..music_far.clone()
+        };
+        assert!(
+            account_soon.needs_renewal(now),
+            "账号票进了它自己那一档就该续,哪怕音乐票还写着六天"
+        );
+        assert_eq!(
+            account_soon.earliest_expiry().unwrap().timestamp(),
+            now.timestamp() + 300,
+            "取的是短那一张"
+        );
+
+        // 同一张账号票只剩二十分钟,却够不上音乐票那一档一小时:短票不该被长票的余量拖着白敲。
+        let account_roomy = Session {
+            access_expire_at: now.timestamp() + 1_200,
+            ..music_far.clone()
+        };
+        assert!(
+            !account_roomy.needs_renewal(now),
+            "账号票的提前量只有 {ACCESS_RENEW_AHEAD_SECONDS} 秒,二十分钟后到还不算急"
+        );
+
+        // 反过来:账号票还长,音乐票先进窗。
+        let music_soon = Session {
+            expire_time: (now + chrono::Duration::minutes(30))
+                .format(EXPIRE_FORMAT)
+                .to_string(),
+            access_expire_at: now.timestamp() + 86_400,
+            ..music_far.clone()
+        };
+        assert!(music_soon.needs_renewal(now));
+        assert_eq!(
+            music_soon.earliest_expiry().unwrap().timestamp(),
+            music_soon.music_expires_at().unwrap().timestamp(),
+            "两张都在时仍取短的: {music_soon:?}"
+        );
+
+        // 两张票的期限都读不出来时,不拿猜出来的时刻去烧续期的本钱。
+        let blind = Session {
+            token: "t".into(),
+            sns_user_id: "u".into(),
+            ..Default::default()
+        };
+        assert_eq!(blind.earliest_expiry(), None);
+        assert!(!blind.needs_renewal(now));
+        assert!(!Session::default().needs_renewal(now));
+    }
+
+    /// 这一条要钉住:音乐票写着七天后到期,账号票却早就过了点。
+    #[test]
+    fn a_dead_account_ticket_expires_the_session_even_if_the_music_one_looks_fresh() {
+        let now = Utc::now();
+        let s = Session {
+            token: "t".into(),
+            sns_user_id: "u".into(),
+            expire_time: (now + chrono::Duration::days(7))
+                .format(EXPIRE_FORMAT)
+                .to_string(),
+            access_token: "at".into(),
+            access_expire_at: now.timestamp() - 1,
+            ..Default::default()
+        };
+        assert!(s.is_expired(now), "账号票过了点,音乐票那七天不算数");
+        assert!(
+            s.seconds_left(now).unwrap() < 0,
+            "报给宿主的剩余时间也得是短的那一张"
+        );
+        assert!(s.needs_renewal(now), "死了更得去续一把");
+    }
+
+    /// `can_renew` 比 `can_refresh` 宽:手上只要有账号票,再走一次 loginEx 就能重铸音乐票。
+    #[test]
+    fn an_account_ticket_alone_is_enough_to_renew() {
+        let now = Utc::now();
+        let bare = Session {
+            token: "t".into(),
+            sns_user_id: "u".into(),
+            ..Default::default()
+        };
+        assert!(!bare.can_renew(now), "三张票都没有,只能重登");
+
+        let only_account = Session {
+            access_token: "at".into(),
+            ..bare.clone()
+        };
+        assert!(only_account.can_renew(now), "有账号票就能走 loginEx");
+        assert!(
+            !only_account.can_refresh(now),
+            "但这一张不等于有 OAuth 的本钱"
+        );
+
+        let only_refresh = Session {
+            refresh_token: "rt".into(),
+            ..bare
+        };
+        assert!(only_refresh.can_renew(now));
+        assert!(only_refresh.can_refresh(now));
     }
 
     #[test]

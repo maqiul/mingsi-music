@@ -3,6 +3,7 @@
 //! 没有专辑图就拿标题第一个字顶着色块,列表、抽屉、播放页三处共用同一套画法,
 //! 所以同首歌在不同地方看上去一定是同一张脸。小封面的圆角走 [`super::RAD_COVER`]
 //! 那个统一刻度,不再按尺寸比例现算 —— 否则一大一小两处会各自圆成不同的样子。
+//! 递进来的都是基准值,画之前一律过一道 `rad()`,圆角那一档才能连封面一起管到。
 
 use gpui::{
     AnyElement, App, FontWeight, Hsla, ImgResourceLoader, IntoElement, ObjectFit, ParentElement,
@@ -10,9 +11,9 @@ use gpui::{
 };
 use gpui_widgets::theme;
 
-use super::RAD_COVER;
 use super::Shell;
 use super::account::image_error_kind;
+use super::{RAD_COVER, rad};
 
 /// 封面上的首字。没有专辑图,就拿标题第一个字当图 —— 中文标题这样最认得出。
 /// 空标题也要有东西撑着色块,不至于是一块纯色。
@@ -49,7 +50,7 @@ pub(super) fn cover_placeholder(index: usize, size: f32, radius: f32, mark: Stri
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(radius))
+        .rounded(rad(radius))
         .bg(cover_tint(index))
         .text_color(cover_ink(index))
         .text_size(px(size * 0.38))
@@ -109,14 +110,14 @@ impl Shell {
         })
         .object_fit(ObjectFit::Cover)
         .size_full()
-        .rounded(px(radius))
+        .rounded(rad(radius))
         .with_loading(move || cover_placeholder(index, size, radius, loading_mark.clone()))
         .with_fallback(move || cover_placeholder(index, size, radius, fallback_mark.clone()));
         div()
             .w(px(size))
             .h(px(size))
             .flex_none()
-            .rounded(px(radius))
+            .rounded(rad(radius))
             .overflow_hidden()
             .child(image)
             .into_any_element()

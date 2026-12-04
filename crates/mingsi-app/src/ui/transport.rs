@@ -16,11 +16,11 @@ use gpui_widgets::{Slider, SliderColors, Tooltip, theme};
 use crate::events::{Command, PlayMode, Quality};
 use crate::state::ViewState;
 
-use super::MONO;
 use super::Shell;
 use super::buttons::{Control, Tool};
 use super::icons::Glyph;
 use super::tone::muted_text;
+use super::{MONO, rad};
 
 impl Shell {
     /// 中间那三颗传输键。主键走中性实心而不是品牌色:这颗键永远在场,
@@ -287,7 +287,7 @@ impl Shell {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(8.))
+            .rounded(rad(8.))
             .text_xs()
             .cursor(CursorStyle::PointingHand)
             .text_color(if lossless {

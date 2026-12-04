@@ -3,18 +3,21 @@ use super::account::{auth_display_name, auth_tag, expiry_note, shows_menu};
 use super::cover::{cover_ink, cover_mark, cover_tint};
 use super::icons::{Glyph, Seg, parse_path, parse_svg, place, segs, span, tab_glyph};
 use super::lyrics::{
-    Follow, RESUME_AFTER, Rhythm, SCALE_MAX, SCALE_MIN, SCALE_STEP, Strip, bump_scale, focus_line,
-    follow_scroll, karaoke, line_fraction, near_font, row_alpha, row_tops, scroll_ceiling,
-    second_line, strip_text, visible_rows,
+    Follow, RESUME_AFTER, Rhythm, Run, SCALE_MAX, SCALE_MIN, SCALE_STEP, Strip, bump_scale,
+    focus_line, focus_runs, focus_span, follow_scroll, karaoke, line_fraction, row_alpha, row_tops,
+    scroll_ceiling, second_line, strip_text, visible_rows,
 };
+use super::settings::{CLOSES, close_rows};
 use super::signals::{clip_callback, member_note, notice_of, quality_gap, refresh_of};
 use super::tint::{average_rgb, page_colors, rgb_to_hsl};
 use super::tone::{
     Tone, access_label, album_line, artists_line, duration_label, eyebrow, index_label,
     played_label, quality_badge, source_badge, spaced, toast_items, tone_bg, tone_color, tone_of,
 };
-use super::{GEOMETRY_QUIET, Settled};
-use crate::appearance::WindowFrame;
+use super::{GEOMETRY_QUIET, Settled, font_factor, radius_factor};
+use crate::appearance::{
+    CloseAction, DEFAULT_FONT_SIZE, DEFAULT_RADIUS, FONT_STEPS, Radius, WindowFrame,
+};
 use crate::events::{Command, Event, NoticeLevel, Playing, Quality};
 use crate::state::{Notice, Tab, ViewState};
 use chrono::{DateTime, Local};
@@ -340,31 +343,6 @@ fn edge_rows_fade_out_and_the_active_line_stays_full() {
 }
 
 #[test]
-fn font_size_grows_toward_the_focus_line_and_stops() {
-    let focus = 200.;
-    // 焦点线上最大,离得越远越小,单调不增。
-    let at = near_font(focus, focus, 20.);
-    assert!(at > 27.0 && at <= 28.01, "焦点处该长满: {at}");
-    let mut previous = at;
-    for step in 0..30 {
-        let size = near_font(focus + step as f32 * 4., focus, 20.);
-        assert!(size <= previous + 1e-3, "字号不是单调回落: {step}");
-        previous = size;
-    }
-    // 离开焦点足够远就钉在基础字号,不会再长,也不会小于基础值。
-    assert_eq!(near_font(focus + 400., focus, 20.), 20.);
-    assert_eq!(near_font(focus, focus, 20.) - 20., 8.0, "增幅上限就是 8px");
-    // 阶跃取半像素:连续变化会让每一帧都重排一次文本。
-    for step in 0..130 {
-        let size = near_font(focus + step as f32 * 0.5, focus, 20.);
-        assert!(
-            (size * 2.0).fract() == 0.0,
-            "字号没落在半像素格子上: {size}"
-        );
-    }
-}
-
-#[test]
 fn karaoke_cut_follows_the_word_axis_and_degrades_to_the_whole_line() {
     let word = |text: &str| Word {
         text: text.into(),
@@ -408,6 +386,117 @@ fn karaoke_cut_follows_the_word_axis_and_degrades_to_the_whole_line() {
         ..Default::default()
     };
     assert_eq!(karaoke(&ghost, Some(1)), ("有字".to_string(), 6));
+}
+
+#[test]
+fn only_the_word_being_sung_grows() {
+    let word = |text: &str| Word {
+        text: text.into(),
+        ..Default::default()
+    };
+    let line = LyricLine {
+        time: 0.0,
+        text: "乌云上的雪".into(),
+        words: vec![word("乌云"), word("上"), word("的雪")],
+        ..Default::default()
+    };
+    let (body, sung) = karaoke(&line, Some(1));
+    let span = focus_span(&line, Some(1)).unwrap();
+    assert_eq!(&body[span.clone()], "上", "区间就是正在唱那一字的字节");
+    assert_eq!(span.end, sung, "放大段的尾正好接在已唱切点上");
+    let runs = focus_runs(&body, sung, Some(span), 20.);
+    assert_eq!(
+        runs,
+        vec![
+            Run {
+                range: 0..6,
+                size: 20.,
+                lit: true
+            },
+            Run {
+                range: 6..9,
+                size: 24.,
+                lit: true
+            },
+            Run {
+                range: 9..15,
+                size: 20.,
+                lit: false
+            },
+        ],
+        "已唱过的其余字回到基础字号,只有正在唱的那一个大 4px"
+    );
+    // 每一段都得能直接拿去 `&text[range]`:切在 UTF-8 中间是 panic。
+    for run in &runs {
+        assert!(body.is_char_boundary(run.range.start), "段头切坏了");
+        assert!(body.is_char_boundary(run.range.end), "段尾切坏了");
+    }
+    // 多字词的放大单位是「段」而不是单个字节:一个词整体长,不会只长半个词。
+    assert_eq!(focus_span(&line, Some(2)).unwrap(), 9..15);
+    // 还没开口与没有逐字轴一样:一个字都不该亮。
+    assert_eq!(focus_span(&line, None), None);
+    assert_eq!(focus_span(&line, Some(9)), None, "下标越界不给区间");
+}
+
+#[test]
+fn a_line_without_a_word_axis_splits_only_by_color() {
+    // 退化成只按颜色切两段,谁也不比谁大。
+    assert_eq!(
+        focus_runs("乌云上的雪", 6, None, 20.),
+        vec![
+            Run {
+                range: 0..6,
+                size: 20.,
+                lit: true
+            },
+            Run {
+                range: 6..15,
+                size: 20.,
+                lit: false
+            },
+        ]
+    );
+    // 一个字都没唱:整行暗着,而不是消失。
+    assert_eq!(
+        focus_runs("乌云", 0, None, 20.),
+        vec![Run {
+            range: 0..6,
+            size: 20.,
+            lit: false
+        }]
+    );
+}
+
+#[test]
+fn a_stale_or_ragged_span_cannot_grow_unsung_text() {
+    // 换歌的那一两帧:文本已经换成新句,下标还是上一首算出来的。
+    // 这时候宁可退回「只按颜色切」,也不能把放大顶到没唱到的字上去。
+    assert_eq!(
+        focus_runs("乌云上的雪", 3, Some(9..15), 20.),
+        vec![
+            Run {
+                range: 0..3,
+                size: 20.,
+                lit: true
+            },
+            Run {
+                range: 3..15,
+                size: 20.,
+                lit: false
+            },
+        ]
+    );
+    // 切在 UTF-8 中间的下标会往回退到边界:不 panic,也不丢字。
+    let runs = focus_runs("乌云", 4, Some(1..4), 20.);
+    let body: String = runs
+        .iter()
+        .map(|run| "乌云"[run.range.clone()].to_string())
+        .collect();
+    assert_eq!(body, "乌云", "拆完再拼回去必须还是整行");
+    assert!(
+        runs.iter().all(|run| run.size == 20. || run.lit),
+        "没唱到的字不该被放大"
+    );
 }
 
 #[test]
@@ -613,7 +702,7 @@ fn local_noon(ymd: &str) -> DateTime<Local> {
 }
 
 #[test]
-fn expiry_note_counts_whole_calendar_days() {
+fn expiry_note_counts_days_above_a_day_and_hours_below() {
     let now = local_noon("2026-12-01");
     assert_eq!(
         expiry_note(Some("2026-12-08T12:00:00+00:00"), now).as_deref(),
@@ -623,9 +712,19 @@ fn expiry_note_counts_whole_calendar_days() {
         expiry_note(Some("2026-12-02T12:00:00+00:00"), now).as_deref(),
         Some("有效期至 2026-12-02,还剩 1 天")
     );
+    // 不足一天必须换成小时:账号票实测只活一小时,按日历天报就成了「还剩 1 天」的谎。
+    assert_eq!(
+        expiry_note(Some("2026-12-01T15:00:00+00:00"), now).as_deref(),
+        Some("剩余有效期约 3 小时")
+    );
+    // 只剩二十分钟:小时数向上取到 1,不说「0 小时」。
+    assert_eq!(
+        expiry_note(Some("2026-12-01T12:20:00+00:00"), now).as_deref(),
+        Some("剩余有效期约 1 小时")
+    );
     assert_eq!(
         expiry_note(Some("2026-12-01T12:00:00+00:00"), now).as_deref(),
-        Some("有效期至 2026-12-01,今天到期")
+        Some("已于 2026-12-01 到期")
     );
     assert_eq!(
         expiry_note(Some("2026-11-28T12:00:00+00:00"), now).as_deref(),
@@ -1140,4 +1239,61 @@ fn geometry_read_from_the_file_is_not_written_back() {
     assert_eq!(settled.note(moved, first, GEOMETRY_QUIET), None);
     let second = first + GEOMETRY_QUIET;
     assert_eq!(settled.note(moved, second, GEOMETRY_QUIET), Some(moved));
+}
+
+/// 字号与圆角的换算系数。默认档必须恰好是 1 —— 那是「没设置过的人画面不该挪」
+/// 唯一的保证;而拿不到一个合理的令牌值时也只能退回 1,不能把整屏算成 NaN。
+#[test]
+fn the_two_factors_default_to_one_and_refuse_a_broken_token() {
+    assert_eq!(
+        font_factor(DEFAULT_FONT_SIZE),
+        1.0,
+        "默认档上不该有任何缩放"
+    );
+    assert_eq!(radius_factor(DEFAULT_RADIUS), 1.0, "标准档上不该有任何缩放");
+    // 四档字号单调递增,系数也得单调递增:亮着哪一档,画面就该是那一档的大小。
+    let mut last = 0.0;
+    for size in FONT_STEPS {
+        let factor = font_factor(size);
+        assert!(factor > last, "{size} 的系数没超过上一档");
+        last = factor;
+    }
+    // 直角档是真直角:系数归 0,界面上每一个圆角都会被压成 0。
+    assert_eq!(radius_factor(Radius::Square.base()), 0.0);
+    // 而最柔和那一档确实比标准档大,否则四档只是四个名字。
+    assert!(radius_factor(Radius::Soft.base()) > 1.0);
+    // 字号那边 0 算坏值:一个 0 号字的界面等于没有界面,该退回默认档。
+    assert_eq!(font_factor(0.0), 1.0);
+    for junk in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(font_factor(junk), 1.0);
+        assert_eq!(radius_factor(junk), 1.0);
+    }
+}
+
+/// 关闭那一排:三档各出现一次,第一格永远是「每次都问」,没托盘时只掉「收进托盘」那一格。
+/// 下标是 `Segmented` 直接拿来用的,顺序错了就会把「退出」办成「收起」。
+#[test]
+fn the_close_row_list_keeps_ask_first_and_drops_the_unreachable_one() {
+    assert_eq!(CLOSES.len(), 3);
+    assert_eq!(CLOSES[0].0, CloseAction::Ask, "兜底亮的必须是「每次都问」");
+    for action in [CloseAction::Ask, CloseAction::Stow, CloseAction::Quit] {
+        let hits = CLOSES.iter().filter(|(got, _)| *got == action).count();
+        assert_eq!(hits, 1, "{action:?} 在那一排里出现了 {hits} 次");
+    }
+    // 文案不能是空的:空串会在 `Segmented` 上画出一格按得动却看不见的空白。
+    assert!(CLOSES.iter().all(|(_, label)| !label.is_empty()));
+    // 没有托盘:那一档不给,剩下两档顺序不变。
+    let no_tray = close_rows(false);
+    assert_eq!(no_tray.len(), 2);
+    assert!(
+        !no_tray
+            .iter()
+            .any(|(action, _)| *action == CloseAction::Stow)
+    );
+    assert_eq!(no_tray[0].0, CloseAction::Ask);
+    assert_eq!(no_tray[1].0, CloseAction::Quit);
+    // 有托盘:三档全给,与 CLOSES 同序。
+    let with_tray = close_rows(true);
+    assert_eq!(with_tray.len(), 3);
+    assert_eq!(with_tray[1].0, CloseAction::Stow);
 }

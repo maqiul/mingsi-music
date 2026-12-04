@@ -25,12 +25,12 @@ use crate::host::AppHost;
 use crate::state::{MAX_NOTICES, Tab, ViewState};
 
 use super::lyric_window::{LyricAsk, lyric_bounds};
-use super::lyrics::{Strip, bump_scale, strip_text};
+use super::lyrics::{SCALE_MAX, SCALE_MIN, Strip, bump_scale, strip_text};
 use super::signals::clip_callback;
 use super::tone::{artists_line, toast_items};
 use super::{
     ANIM, CLIP_MAX, CLIP_TICKS, DesktopLyric, Follow, GEOMETRY_QUIET, PUMP, Settled, Shell,
-    ShellConfig, trace_sample,
+    ShellConfig, font_scale, trace_sample,
 };
 
 impl Focusable for Shell {
@@ -44,6 +44,11 @@ impl Render for Shell {
         // 先量一下窗口停在哪儿。只动两个私有缓存与一个文件,不改状态也不 `notify`:
         // 渲染里起一轮重绘就是个死循环。
         self.note_frame(window);
+        // 字号那一档换算成 rem 基准。gpui 里 `text_sm()`、`gap_2()`、`p_3()` 这些全部
+        // 走 `rems()`,乘上这个数等于给整屏做一次网页缩放 —— 字与间距一起长,才不会
+        // 出现「字大了、行距没变」那种挤成一团的样子。硬写的像素字号则由 `fs()` 接管,
+        // 两者拿的是同一个系数。桌面歌词窗不在这里:它有自己的倍数,见 `lyric_window`。
+        window.set_rem_size(px(16. * font_scale()));
         // 播放器模式的底色要一直铺到窗口最下沿 —— 底部播放条那一块也属于这一页。
         // 所以渐变在根上铺一次:正文与播放条各铺各的,接缝处必然错开一档。
         let page_bg = if self.player_page {
@@ -126,7 +131,8 @@ impl Render for Shell {
             .child(self.login_modal(cx))
             .child(self.name_modal(cx))
             .child(self.delete_modal(cx))
-            .child(self.close_modal(cx));
+            .child(self.close_modal(cx))
+            .child(self.settings_modal(cx));
         root.child(self.toast.clone())
     }
 }
@@ -185,6 +191,8 @@ impl Shell {
             naming: None,
             confirm_del: None,
             closing: false,
+            settings_open: false,
+            remember_close: false,
             name_input,
             queue_open: false,
             player_page: false,
@@ -472,14 +480,25 @@ impl Shell {
         self.tweak_prefs(cx, move |prefs| prefs.lyric = Some(spot));
     }
 
-    /// 切深浅:先改全局令牌再刷窗口,最后落盘。顺序反了会先看到一帧旧配色。
+    /// 切深浅:先把这一项写进偏好,再整份打到令牌上,最后催一轮重绘。顺序反了会先看到一帧旧配色。
+    ///
+    /// 为什么不再单独拿一个 `bool` 去 `apply`:令牌现在由明暗、主色、圆角、字号、动效五件事
+    /// 共同派生,只递一个布尔就会把其余四项重置回默认 —— 那就是「切一下主题,设置里调的东西全部
+    /// 默默跑回去」那种查半天的问题。
     pub(super) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.dark = !self.dark;
-        appearance::apply(self.dark);
+        let dark = !self.dark;
+        self.tweak_theme(cx, move |prefs| prefs.dark = dark);
+    }
+
+    /// 改主题类的偏好只走这一条:写进 `Prefs` 并落盘,再拿整份偏好重打一次令牌。
+    /// 只改偏好不打令牌是「设了要重启才生效」,只打令牌不改偏好是「这一眼好看、下次又跑掉」。
+    pub(super) fn tweak_theme(&mut self, cx: &mut Context<Self>, tweak: impl FnOnce(&mut Prefs)) {
+        self.tweak_prefs(cx, tweak);
+        appearance::apply(&self.config.prefs);
+        // 标题栏那颗太阳/月亮与播放器模式的底色都读这一份,得跟着偏好走。
+        self.dark = self.config.prefs.dark;
         // 令牌是进程级的,已经开着的窗口不会自己重画,得显式催一轮。
         cx.refresh_windows();
-        let dark = self.dark;
-        self.tweak_prefs(cx, move |prefs| prefs.dark = dark);
         cx.notify();
     }
 
@@ -587,8 +606,23 @@ impl Shell {
     /// 拧一档字号并当场推过去。等下一拍要延后 120ms,按下去没反应的手感不值得留。
     fn bump_lyric_scale(&mut self, up: bool, cx: &mut Context<Self>) {
         let next = bump_scale(self.config.prefs.lyric_scale, up);
+        self.apply_lyric_scale(next, cx);
+    }
+
+    /// 把歌词字号定到人给的数上。设置弹窗那根滑杆交的是绝对值而不是「再拧一档」,
+    /// 所以钳范围与抹尾数这两件事得按同一套规矩再做一遍。
+    pub(super) fn set_lyric_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
+        let next = if scale.is_finite() {
+            (scale.clamp(SCALE_MIN, SCALE_MAX) * 10.).round() / 10.
+        } else {
+            appearance::DEFAULT_LYRIC_SCALE
+        };
+        self.apply_lyric_scale(next, cx);
+    }
+
+    /// 两条改字号的路共用的收尾:没变就不落盘也不重绘,免得按住不松时每一帧都在写文件。
+    fn apply_lyric_scale(&mut self, next: f32, cx: &mut Context<Self>) {
         if (next - self.config.prefs.lyric_scale).abs() < 0.001 {
-            // 已经顶到边界。不落盘也不重绘,免得按住不松时每一帧都在写文件。
             return;
         }
         self.tweak_prefs(cx, move |prefs| prefs.lyric_scale = next);

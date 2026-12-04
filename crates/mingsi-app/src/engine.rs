@@ -12,9 +12,9 @@
 //! 生产环境两者都是同一个 `Arc<PluginClient>`;测试里换成假源即可跑完整条链路。
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use mingsi_library::{HISTORY_CAP, Importer, Library, Recording, RecordingId};
@@ -57,6 +57,9 @@ pub const IMPORT_PAGE: u32 = 100;
 pub const MAX_IMPORT_PAGES: usize = 50;
 /// 指令队列容量。队列满说明引擎正卡在一次长调用里,新指令直接退回而不是无限堆。
 pub const COMMAND_QUEUE: usize = 64;
+/// 两次自动重登之间的最短间隔。冷却从「上一次试过」算起而不是「上一次成了」算起:
+/// 重登成了却仍然放不出来,说明问题不在这张票,再弹只是把用户留在同一个循环里。
+pub const AUTO_LOGIN_COOLDOWN: Duration = Duration::from_secs(600);
 /// 进度落盘的节流步长(秒)。心跳每 500ms 一跳,照那个频率写就是每秒两次同样的行;
 /// 一半的播放会话超过五分钟,攒到 5 秒再写的代价是崩溃时最多丢 5 秒。
 pub const RESUME_SAVE_STEP: i64 = 5;
@@ -261,7 +264,10 @@ impl EngineHandle {
                     // 三项偏好的当前值就是刚喂进去的那一份,库里已是最新,不必标脏。
                     dirty_prefs: false,
                     saved_secs: session.resume.map_or(0, |item| item.secs.floor() as i64),
+                    length_fixed_for: None,
                     auto_skips: 0,
+                    login_reply: None,
+                    auto_login_at: None,
                     cmd: cmd_rx,
                     tx: ev_tx,
                 };
@@ -488,8 +494,14 @@ struct Worker {
     dirty_prefs: bool,
     /// 最近一次写进库里的秒数(取整)。拿它做减法才知道位置有没有走出节流窗。
     saved_secs: i64,
+    /// 已经为哪一首补报过解码器的真实总长。同一首只补一次,免得心跳反复重发快照。
+    length_fixed_for: Option<RecordingId>,
     /// 自动切歌连着失败了几首。真的放出来一首就归零,连到 [`MAX_AUTO_SKIP`] 才认输停车。
     auto_skips: usize,
+    /// 自动登录线程的回执箱。`Some` = 那一趟还没收场:期间不再开第二场,也不让手动那一次插进来。
+    login_reply: Option<LoginReply>,
+    /// 上一次自动重登的时刻。冷却窗没过就不再重试。
+    auto_login_at: Option<Instant>,
     cmd: Receiver<Command>,
     tx: Sender<Event>,
 }
@@ -503,6 +515,52 @@ pub fn broken_track_error(err: &PlayerError) -> bool {
         err,
         PlayerError::Source(_) | PlayerError::NoSource(_) | PlayerError::NoPlayableStream(_)
     )
+}
+
+/// 自动登录那一趟的结果:插件报的成败,加上它那句话。
+struct AutoLoginOutcome {
+    succeeded: bool,
+    message: String,
+}
+
+/// 自动登录的回执箱:线程往里放一句,心跳取走。箱里空着就是还没谈完。
+type LoginReply = Arc<Mutex<Option<AutoLoginOutcome>>>;
+
+/// 自动登录线程的回执守卫:无论走到哪条路都得往箱里放一句。
+///
+/// `auth_login` 跨越子进程、网络、宿主锁,半路 panic 而不留话,回执箱就永远挂着 ——
+/// 此后既不自动重登,手动那颗钮也被挡住。漏下的那一句由 `Drop` 补上。
+struct LoginReport {
+    reply: LoginReply,
+    /// 已经写过就置真,`Drop` 里不再补一句失败。
+    handed: bool,
+}
+
+/// 回执箱只许写一次,拿不到锁也不能 panic:锁被占住只能说明写的人还在路上。
+fn reply_slot(reply: &LoginReply) -> std::sync::MutexGuard<'_, Option<AutoLoginOutcome>> {
+    reply
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl LoginReport {
+    /// 把结果写进回执箱,`Drop` 就不再补失败。
+    fn finish(mut self, succeeded: bool, message: String) {
+        self.handed = true;
+        *reply_slot(&self.reply) = Some(AutoLoginOutcome { succeeded, message });
+    }
+}
+
+impl Drop for LoginReport {
+    fn drop(&mut self) {
+        if self.handed {
+            return;
+        }
+        *reply_slot(&self.reply) = Some(AutoLoginOutcome {
+            succeeded: false,
+            message: "登录线程提前断了".to_string(),
+        });
+    }
 }
 
 impl Worker {
@@ -947,11 +1005,13 @@ impl Worker {
         self.emit_queue();
     }
 
-    /// 起播失败的分类:需要登录时顺手把登录态刷新出来,UI 能直接把「去登录」摆上。
+    /// 起播失败的分类:需要登录时不只刷新状态,还自己重走一次 PKCE(托管浏览器那条路
+    /// 全程不用碰键盘),而不是把「去登录」这颗按钮丢给用户。
     fn report_play_error(&mut self, err: &PlayerError) {
         self.notice(NoticeLevel::Error, err.to_string());
-        if matches!(err, PlayerError::NeedsLogin(_)) {
+        if matches!(err, PlayerError::NeedsLogin { .. }) {
             self.refresh_status();
+            self.auto_login();
         }
     }
 
@@ -1068,9 +1128,11 @@ impl Worker {
         });
     }
 
-    /// 心跳:先落盘,再处理「播完自动切歌」,最后回显位置。
+    /// 心跳:先收自动登录的回执,再落盘,再处理「播完自动切歌」,最后回显位置。
     fn tick(&mut self) {
-        // 落盘排在最前面:没歌在播时用户照样会拧音量、换模式,那一次的改动不该拖到退出才写。
+        // 回执排在最前面:队列能不能接着放、登录卡能不能收起,全看这一句。
+        self.collect_auto_login();
+        // 落盘排在切歌之前:没歌在播时用户照样会拧音量、换模式,那一次的改动不该拖到退出才写。
         self.persist();
         if self.player.now_playing().is_none() {
             // 一首都没起来,手上却还压着「往后试」的额度:那是手动起播撞上坏歌留下的账,
@@ -1092,10 +1154,34 @@ impl Worker {
                 return;
             }
         }
+        // 解码器报的真实总长比快照晚到一步:起播那一刻手上只有平台那个数。
+        self.republish_length();
         if self.audio_on {
             let secs = self.player.position_secs();
             self.emit(Event::Position { secs });
         }
+    }
+
+    /// 真实总长与快照里那一条对不上时补发一次快照。同一首只补一次:
+    /// 解码器报过数就不再改口,反复重发只会让界面白重绘。
+    fn republish_length(&mut self) {
+        // 先把要比的两个数取出来,免得拿着 `self.player` 的借用去改 `self` 的另一个字段。
+        let Some(np) = self.player.now_playing() else {
+            return;
+        };
+        let (rid, meta) = (np.recording_id, np.duration_seconds);
+        let Some(real) = self.player.duration_secs() else {
+            return;
+        };
+        if self.length_fixed_for == Some(rid) {
+            return;
+        }
+        // 两边本就对得上(或者只差一帧):没什么可补的。
+        if meta.is_some_and(|held| (held - real).abs() < 1.0) {
+            return;
+        }
+        self.length_fixed_for = Some(rid);
+        self.emit_playing();
     }
 
     /// 切歌切完了该报什么。落在真能响的一首上就亮播放态;顺序模式走到队尾是「停下」
@@ -1198,7 +1284,8 @@ impl Worker {
             cover_url: np.cover_url.clone(),
             quality: np.quality.clone(),
             access: np.access,
-            duration_seconds: np.duration_seconds,
+            // 以解码器报出的真实总长为先:曲库那一条是平台说的,平台会说谎。
+            duration_seconds: self.player.duration_secs(),
             lyrics,
             favorite,
             // 这份快照是「整张」的:连出声与否一起报,UI 不再拿「收到 Playing」当出声。
@@ -2008,6 +2095,13 @@ impl Worker {
         let Some(src) = self.need_source() else {
             return;
         };
+        // 自动那场还没收场时不再开第二场:回调只有一个,后到的凭据会把前一份顶掉。
+        if self.login_reply.is_some() {
+            return self.notice(
+                NoticeLevel::Info,
+                "已经在等你完成登录了,先把当前这个窗口走完",
+            );
+        }
         let desc = src.descriptor();
         let kind = desc
             .capabilities
@@ -2040,6 +2134,92 @@ impl Worker {
             },
             message,
         );
+    }
+
+    /// 凭据被平台判死时,引擎自己再去谈一次登录。
+    ///
+    /// 另起线程而不是像手动那条一样直接调 `auth_login`:那一枪最长挂满 `LOGIN_WAIT`(300 秒),
+    /// 压在主循环上等于三分钟里搜索、暂停、切歌全点不动。结果写进回执箱,由下一次心跳收。
+    fn auto_login(&mut self) {
+        // 已经有人在谈了:同时开两个授权窗口只会让用户不知道该扫哪一个。
+        if self.login_reply.is_some() {
+            return;
+        }
+        if self
+            .auto_login_at
+            .is_some_and(|at| at.elapsed() < AUTO_LOGIN_COOLDOWN)
+        {
+            return;
+        }
+        let Some(src) = self.source.clone() else {
+            return;
+        };
+        // 音源不受理登录(纯离线桩那一类)时,开了也只会白弹一个窗口。
+        let Some(kind) = src.descriptor().capabilities.login_kinds.first().cloned() else {
+            return;
+        };
+        let reply = Arc::new(Mutex::new(None));
+        self.login_reply = Some(reply.clone());
+        self.auto_login_at = Some(Instant::now());
+        self.notice(
+            NoticeLevel::Info,
+            format!("登录失效了,正在自动重新打开授权窗口({kind}),完成后会接着放"),
+        );
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("mingsi-auto-login".to_string())
+            .spawn(move || {
+                let report = LoginReport {
+                    reply,
+                    handed: false,
+                };
+                let outcome = src.auth_login(&kind);
+                let (succeeded, message) = match &outcome {
+                    Ok(r) => {
+                        // 登录态直接用插件刚返回的这一份,再问一次 `auth_status` 只是多一趟往返。
+                        let _ = tx.send(Event::Auth(r.status.clone()));
+                        (r.succeeded, login_message(r))
+                    }
+                    Err(e) => (false, e.to_string()),
+                };
+                report.finish(succeeded, message);
+            });
+        // 线程起不来就当场认失败:回执箱得立刻摘掉,否则永远收不到货。
+        if spawned.is_err() {
+            self.login_reply = None;
+            self.notice(NoticeLevel::Warn, "自动重新登录没跑起来,可在账号页手动登录");
+        }
+    }
+
+    /// 收一次自动登录的回执。还没谈完就一句都不说,界面继续顶着旧的登录卡。
+    fn collect_auto_login(&mut self) {
+        let taken = match &self.login_reply {
+            Some(reply) => reply_slot(reply).take(),
+            None => return,
+        };
+        let Some(outcome) = taken else {
+            return;
+        };
+        self.login_reply = None;
+        self.finish_auto_login(outcome.succeeded, outcome.message);
+    }
+
+    /// 自动登录那一场收场:收起登录卡,票换回来了就把队列推回去。
+    fn finish_auto_login(&mut self, succeeded: bool, message: String) {
+        // 与手动那一条同一个说法:窗口已经让出来了,登录卡就该收起。
+        self.emit(Event::LoginDone { succeeded });
+        if !succeeded {
+            self.refresh_status();
+            return self.notice(
+                NoticeLevel::Warn,
+                format!("自动重新登录没成功,可在账号页手动登录: {message}"),
+            );
+        }
+        self.notice(NoticeLevel::Info, format!("已自动重新登录,{message}"));
+        // 票换回来了由引擎把队列推回去,不该再让用户按一下播放键。
+        if self.player.now_playing().is_none() && !self.player.queue().is_empty() {
+            self.resume_from_queue();
+        }
     }
 
     fn verify(&mut self) {
@@ -2194,6 +2374,8 @@ mod tests {
         charts_err: bool,
         /// 让这些平台曲目 id 的解析故意失败。用来钉「一首坏了不能把整条队列判死」。
         resolve_fail: Vec<String>,
+        /// 置真之后解析一律回「要登录」。得是共享的:测试要在自动登录回来后把它收掉。
+        login_dead: Arc<Mutex<bool>>,
         album: AlbumDetail,
         artist: ArtistDetail,
         pages: Vec<ImportPage>,
@@ -2232,6 +2414,7 @@ mod tests {
                 charts: Vec::new(),
                 charts_err: false,
                 resolve_fail: Vec::new(),
+                login_dead: Arc::new(Mutex::new(false)),
                 album: album_of("一张专辑", vec![track("a1", "专辑曲")]),
                 artist: artist_of("一位艺人", vec![track("t1", "艺人曲")]),
                 pages: Vec::new(),
@@ -2354,6 +2537,9 @@ mod tests {
         }
         fn resolve(&self, track: &Track, _quality: &str) -> Result<Playback, SourceError> {
             self.note(&format!("resolve:{}", track.id));
+            if *self.login_dead.lock().unwrap() {
+                return Err(SourceError::Login("凭据已失效,请重新登录".into()));
+            }
             if self.resolve_fail.iter().any(|bad| bad == &track.id) {
                 return Err(SourceError::Other(format!("{} 拿不到地址", track.id)));
             }
@@ -2459,11 +2645,17 @@ mod tests {
             if *self.login_err.lock().unwrap() {
                 return Err(SourceError::Canceled);
             }
-            self.login
+            let outcome = self
+                .login
                 .lock()
                 .unwrap()
                 .clone()
-                .ok_or_else(|| SourceError::Other("没有结果".into()))
+                .ok_or_else(|| SourceError::Other("没有结果".into()))?;
+            // 谈成了就把「要登录」那句收掉:换到新票就不该再被判死。
+            if outcome.succeeded {
+                *self.login_dead.lock().unwrap() = false;
+            }
+            Ok(outcome)
         }
         fn auth_logout(&self) -> Result<(), SourceError> {
             self.note("logout");
@@ -2562,7 +2754,10 @@ mod tests {
             resume: None,
             dirty_prefs: false,
             saved_secs: 0,
+            length_fixed_for: None,
             auto_skips: 0,
+            login_reply: None,
+            auto_login_at: None,
             cmd: cmd_rx,
             tx: ev_tx,
         };
@@ -2580,6 +2775,34 @@ mod tests {
     /// 把已经产生的事件全收走。
     fn drain(rx: &Receiver<Event>) -> Vec<Event> {
         rx.try_iter().collect()
+    }
+
+    /// 等一条后台线程把事情办完。假源是当场返回的,正常情况下几十毫秒就够。
+    fn wait_until(done: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("后台线程没在一秒内办完");
+    }
+
+    /// 流水里谈过几次登录。
+    fn login_calls(log: &[String]) -> usize {
+        log.iter().filter(|c| c.starts_with("login:")).count()
+    }
+
+    /// 跳几次心跳把自动登录的回执收掉。假源当场就返回,一秒收不到就是哪里挂住了。
+    fn wait_reply(worker: &mut Worker) {
+        for _ in 0..200 {
+            worker.collect_auto_login();
+            if worker.login_reply.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("自动登录的回执没在一秒内落地");
     }
 
     fn find<T>(events: Vec<Event>, pick: impl Fn(Event) -> Option<T>) -> Option<T> {
@@ -3125,9 +3348,10 @@ mod tests {
             SourceError::Other("拿不到地址".into())
         )));
         assert!(broken_track_error(&PlayerError::NoPlayableStream(1)));
-        assert!(!broken_track_error(&PlayerError::NeedsLogin(
-            "huawei".into()
-        )));
+        assert!(!broken_track_error(&PlayerError::NeedsLogin {
+            source_id: "huawei".into(),
+            reason: String::new(),
+        }));
         assert!(!broken_track_error(&PlayerError::QueueIndexOutOfBounds(9)));
         assert!(!broken_track_error(&PlayerError::QueueEmpty));
     }
@@ -4052,6 +4276,126 @@ mod tests {
         );
     }
 
+    /// 一张被平台判死的票该换来一次新的授权,而不是一句「请你去登录」。
+    /// 谈的过程在另一条线程上,所以只能等流水里出现那一枪。
+    #[test]
+    fn a_dead_ticket_reopens_the_auth_window_on_its_own() {
+        let fake = Fake {
+            tracks: vec![track("t1", "要登录的歌")],
+            login_dead: Arc::new(Mutex::new(true)),
+            login: Arc::new(Mutex::new(Some(AuthResult {
+                succeeded: true,
+                persisted: true,
+                status: AuthStatus {
+                    state: AuthState::SignedIn,
+                    ..Default::default()
+                },
+                error_code: None,
+                error_message: None,
+            }))),
+            ..Default::default()
+        };
+        let dead = fake.login_dead.clone();
+        let calls = fake.trace();
+        let (mut worker, rx, _, _) = harness(Some(fake));
+        worker.handle(Command::Search { query: "q".into() });
+        worker.handle(Command::PlayFrom {
+            list: ListKind::Results,
+            index: 0,
+        });
+        let events = drain(&rx);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Notice { message, .. } if message.contains("自动重新打开授权窗口")
+            )),
+            "判死当场就该自己去谈一次: {events:?}"
+        );
+        wait_until(|| trace_of(&calls).contains(&"login:webview".to_string()));
+        // 谈的过程中不许再开第二场,也不许手动那一次插进来:回调只有一个,多一个窗口就多一份顶替。
+        worker.auto_login();
+        worker.handle(Command::Login);
+        assert_eq!(login_calls(&trace_of(&calls)), 1);
+        let events = drain(&rx);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Notice { message, .. } if message.contains("先把当前这个窗口走完")
+            )),
+            "手动那一次得被挡住: {events:?}"
+        );
+        // 回执由心跳收:收下之后假源也该换到新票了。
+        wait_reply(&mut worker);
+        assert!(!*dead.lock().unwrap(), "谈成了就不该还被判死");
+        let events = drain(&rx);
+        assert_eq!(
+            find(events.clone(), |ev| match ev {
+                Event::LoginDone { succeeded } => Some(succeeded),
+                _ => None,
+            }),
+            Some(true)
+        );
+        let playing = find(events, is_playing).expect("票换回来了就该接着放");
+        assert_eq!(playing.title, "要登录的歌");
+    }
+
+    /// 自动重登失败后不能接着再试:一次授权要用户扫一次码,连弹几个窗口只是骚扰。
+    #[test]
+    fn a_failed_auto_login_waits_out_the_cooldown_before_trying_again() {
+        let fake = Fake {
+            tracks: vec![track("t1", "要登录的歌")],
+            login_dead: Arc::new(Mutex::new(true)),
+            login: Arc::new(Mutex::new(Some(AuthResult {
+                succeeded: false,
+                persisted: false,
+                status: AuthStatus {
+                    state: AuthState::Expired,
+                    ..Default::default()
+                },
+                error_code: None,
+                error_message: Some("用户取消了授权".to_string()),
+            }))),
+            ..Default::default()
+        };
+        let calls = fake.trace();
+        let (mut worker, rx, _, _) = harness(Some(fake));
+        worker.auto_login();
+        wait_reply(&mut worker);
+        let events = drain(&rx);
+        assert_eq!(
+            find(events.clone(), |ev| match ev {
+                Event::LoginDone { succeeded } => Some(succeeded),
+                _ => None,
+            }),
+            Some(false)
+        );
+        let notices: Vec<_> = events.into_iter().filter_map(is_notice).collect();
+        assert!(
+            notices
+                .iter()
+                .any(|(_, m)| m.contains("可在账号页手动登录") && m.contains("用户取消了授权")),
+            "失败了得说清下一步与原因: {notices:?}"
+        );
+        // 回执已经收下,但冷却窗没过:再撞一次也不重开。
+        assert!(worker.login_reply.is_none());
+        worker.auto_login();
+        assert_eq!(login_calls(&trace_of(&calls)), 1);
+        assert!(worker.auto_login_at.is_some(), "试过就得记账");
+    }
+
+    /// 不受理登录的音源(纯离线桩那一类)不能白弹一个窗口。
+    #[test]
+    fn a_source_that_takes_no_login_is_not_asked_to_authenticate() {
+        let mut fake = Fake::default();
+        fake.desc.capabilities.login_kinds.clear();
+        let calls = fake.trace();
+        let (mut worker, rx, _, _) = harness(Some(fake));
+        worker.auto_login();
+        assert!(drain(&rx).is_empty(), "不该弹窗口也不该说一句空话");
+        assert!(worker.login_reply.is_none(), "没起跑就不能占着回执箱");
+        assert_eq!(login_calls(&trace_of(&calls)), 0);
+    }
+
     #[test]
     fn logout_clears_the_host_namespace() {
         let (mut worker, rx, host, _) = harness(Some(Fake::default()));
@@ -4316,7 +4660,10 @@ mod tests {
             resume: None,
             dirty_prefs: false,
             saved_secs: 0,
+            length_fixed_for: None,
             auto_skips: 0,
+            login_reply: None,
+            auto_login_at: None,
             cmd: cmd_rx,
             tx: ev_tx,
         };

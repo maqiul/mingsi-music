@@ -10,8 +10,8 @@ use gpui::{
 };
 use gpui_widgets::{Tooltip, theme};
 
-use super::Shell;
 use super::icons::{Glyph, glyph, glyph_solid};
+use super::{Shell, rad};
 
 /// 一颗控制键的外观参数。四项打包传递,既让 `control` 的参数表留在 clippy 门槛之下,
 /// 也让「主键 / 副键」这两种尺寸在调用点上直接说出来,而不是散落四个裸数字。
@@ -188,7 +188,7 @@ impl Shell {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(8.))
+            .rounded(rad(8.))
             .when(enabled, |d| d.cursor(CursorStyle::PointingHand))
             .when(enabled, |d| {
                 d.hover(|style| style.bg(theme::fill_quaternary()))

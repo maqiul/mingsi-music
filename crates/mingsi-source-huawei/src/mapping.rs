@@ -36,22 +36,39 @@ pub fn ensure_ok(resp: &Value) -> Result<(), SourceError> {
         .or_else(|| resp.get("resultCode"));
     match code.map(code_str) {
         Some(s) if s == "000000" => Ok(()),
-        // 把平台自己的那句话一并带上:光凭 990000 这种码分不出「凭据死了」还是
-        // 「这一问本身不合」,而日志里多一句原话就能定下来。
-        Some(s) => Err(SourceError::Other(match business_note(resp) {
-            Some(note) => format!("华为音乐业务码 {s}:{note}"),
-            None => format!("华为音乐业务码 {s}"),
-        })),
+        Some(s) => {
+            // 带上平台自己的那句话:光凭数字码分不出「凭据死了」还是「这一问本身不合」。
+            let note = business_note(resp);
+            // 凭据判决落成 `Login`:上层靠这个分类才能停下整条队列而不是逐首跳过。
+            if CREDENTIAL_CODES.contains(&s.as_str()) {
+                return Err(SourceError::Login(match note {
+                    Some(note) => format!("华为音乐凭据被拒 {s}:{note}"),
+                    None => format!("华为音乐凭据被拒 {s}"),
+                }));
+            }
+            Err(SourceError::Other(match note {
+                Some(note) => format!("华为音乐业务码 {s}:{note}"),
+                None => format!("华为音乐业务码 {s}"),
+            }))
+        }
         None => Err(SourceError::Protocol(
             "响应缺少 result.resultCode".to_string(),
         )),
     }
 }
 
+/// 平台当面拒凭据的业务码。只收实测见过的:`990006` 直说 "User token expired!",本身就是一张
+/// 凭据判决;`990000`「System error!」是万金油(会话有效时也吃过,去掉 token 同一问反倒
+/// 成功),拿它反证「凭据死了」会把平台自己的报错说成用户未登录。
+const CREDENTIAL_CODES: &[&str] = &["990006"];
+
 /// 业务失败时平台给的一句话。没有就给 None,绝不编。截到 160 字,
 /// 免得哪天这句里塞进个签名地址之类把日志搅脏。
+///
+/// 键名以实测为准:回包给的是 `resultMessage`(成功时 "Success!",token 作废时
+/// "System error!"),其余三个是别的服务端形态的兜底。
 fn business_note(resp: &Value) -> Option<String> {
-    ["resultMsg", "message", "msg"]
+    ["resultMessage", "resultMsg", "message", "msg"]
         .iter()
         .find_map(|key| dig(resp, key).and_then(Value::as_str))
         .and_then(nonempty)
@@ -303,6 +320,61 @@ impl SearchDiagnostics {
             self.item_keys,
             self.nested_keys
         )
+    }
+}
+
+/// 一份响应的字段形状:键名(嵌套的写作 `父.子`)+ 各自的类型,串只报长度。
+///
+/// 存在的理由是登录链路只能对着真机看:平台到底下发了哪些字段,直接决定了手里有没有
+/// 没用上的本钱(`refresh_expires_in` 到底给没给、`expires_in` 是不是真的一小时)。
+/// 串一律不落值——token、签名地址、用户数据都从这一层过。数字则原样报,因为要看的就是
+/// `expires_in` 这一类期限字段。
+///
+/// 业务响应爱把负载挂在 `result` 底下,只看顶层会压成一行 `result=obj(4)`,一个字段名都读
+/// 不到,所以往里钻一层。再深就只报条目数:形状是抄进日志用的,不能长成一篇文章。
+pub fn shape(resp: &Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    match resp {
+        Value::Object(map) => {
+            for (key, child) in map {
+                shape_entry(key, child, SHAPE_NESTED_DEPTH, &mut parts);
+            }
+        }
+        other => parts.push(format!("value={}", shape_of_value(other))),
+    }
+    // 排过序,同一个响应两次成型完全一致,日志才对得上。
+    parts.sort();
+    parts.join(" ")
+}
+
+/// 对象还能往里钻几层。
+const SHAPE_NESTED_DEPTH: usize = 1;
+
+/// 把单个字段(含其下一层子字段)的形状并进 `parts`,`path` 是它到根的点号路径。
+fn shape_entry(path: &str, value: &Value, depth: usize, parts: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            parts.push(format!("{path}=obj({})", map.len()));
+            if depth == 0 {
+                return;
+            }
+            for (key, child) in map {
+                shape_entry(&format!("{path}.{key}"), child, depth - 1, parts);
+            }
+        }
+        other => parts.push(format!("{path}={}", shape_of_value(other))),
+    }
+}
+
+/// 单个值的形状:类型打头,串给字符数,数组与对象给条目数,数字给本身。
+fn shape_of_value(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(flag) => format!("bool({flag})"),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => format!("str({})", s.chars().count()),
+        Value::Array(list) => format!("arr({})", list.len()),
+        Value::Object(map) => format!("obj({})", map.len()),
     }
 }
 
@@ -1153,13 +1225,21 @@ mod tests {
     fn ensure_ok_carries_the_platform_note() {
         // 平台的原话要透出来,否则一个 990000 无法定侧。
         let err = ensure_ok(
-            &json!({ "result": { "resultCode": "990000", "resultMsg": "系统内部错误" } }),
+            &json!({ "result": { "resultCode": "990000", "resultMessage": "System error!" } }),
         )
         .unwrap_err();
         assert!(
-            matches!(&err, SourceError::Other(msg) if msg == "华为音乐业务码 990000:系统内部错误"),
+            matches!(&err, SourceError::Other(msg) if msg == "华为音乐业务码 990000:System error!"),
             "业务码与原话都要在: {err:?}"
         );
+        // 老键名仍然认,别把已经见过的形态改没了。
+        let older =
+            ensure_ok(&json!({ "result": { "resultCode": "100001", "resultMsg": "参数不合法" } }))
+                .unwrap_err();
+        assert!(matches!(
+            &older,
+            SourceError::Other(msg) if msg == "华为音乐业务码 100001:参数不合法"
+        ));
         // 没给原话时不编,也不留多余分隔符。
         let bare = ensure_ok(&json!({ "result": { "resultCode": "990000" } })).unwrap_err();
         assert!(matches!(
@@ -1179,6 +1259,58 @@ mod tests {
             ensure_ok(&json!({})),
             Err(SourceError::Protocol(_))
         ));
+    }
+
+    #[test]
+    fn a_credential_verdict_is_not_a_plain_business_code() {
+        // 实测:音乐票作废后业务端点回 990000,loginEx 却回 990006 并直说 token expired。
+        // 前者不能拿去反证凭据死了,后者必须能。
+        let dead = ensure_ok(&json!({
+            "result": { "resultCode": "990006", "resultMessage": "User Authenticate failed : User token expired!" }
+        }))
+        .unwrap_err();
+        assert!(
+            matches!(&dead, SourceError::Login(msg) if msg.contains("990006") && msg.contains("expired")),
+            "凭据判决要落成 Login: {dead:?}"
+        );
+        // 万金油仍算普通业务错,不把平台自己报的一次错说成用户未登录。
+        let vague = ensure_ok(&json!({ "result": { "resultCode": "990000" } })).unwrap_err();
+        assert!(
+            matches!(&vague, SourceError::Other(_)),
+            "990000 仍是普通业务错: {vague:?}"
+        );
+    }
+
+    /// 形状只报键名与长度,串值一个都不许漏出去。
+    #[test]
+    fn shape_lists_keys_and_lengths_but_never_string_values() {
+        let resp = json!({
+            "access_token": "SECRET-VALUE",
+            "expires_in": 3600,
+            "scope": "openid profile",
+            "songSimpleInfos": [1, 2],
+            "result": { "resultCode": "000000" },
+            "deep": { "mid": { "leaf": 1 } },
+            "nil": null,
+        });
+        let line = shape(&resp);
+        assert!(!line.contains("SECRET-VALUE"), "凭据不许进日志: {line}");
+        assert!(!line.contains("000000"), "嵌套里的串也不算形状: {line}");
+        assert!(line.contains("access_token=str(12)"), "{line}");
+        assert!(
+            line.contains("expires_in=3600"),
+            "期限就是要看的那一个: {line}"
+        );
+        assert!(line.contains("songSimpleInfos=arr(2)"), "{line}");
+        assert!(line.contains("result=obj(1)"), "{line}");
+        assert!(line.contains("nil=null"), "{line}");
+        // 负载挂在 result 里,键名不钻进去就等于一个字都没报。
+        assert!(line.contains("result.resultCode=str(6)"), "{line}");
+        // 只钻一层:第三层就只报条目数,不然形状能长成一篇文章。
+        assert!(line.contains("deep.mid=obj(1)"), "{line}");
+        assert!(!line.contains("deep.mid.leaf"), "钻过头了: {line}");
+        // 键名排过序,同一个响应两次成型完全一致,日志才对得上。
+        assert_eq!(line, shape(&resp));
     }
 
     #[test]

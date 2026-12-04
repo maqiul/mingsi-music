@@ -18,7 +18,7 @@ use crate::appearance::LyricSpot;
 use super::icons::{Glyph, glyph};
 use super::lyrics::{Rhythm, Strip};
 use super::visible_at;
-use super::{DesktopLyric, Shell};
+use super::{DesktopLyric, Shell, rad};
 
 /// 窗口宽。整块窗口都是拖拽区,宁可宽一点也别窄:窄了长句要被省略号吃掉,
 /// 而 gpui 既没有「按内容自动改窗口大小」,也没有事后改大小的接口。
@@ -110,7 +110,7 @@ impl DesktopLyric {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(8.))
+            .rounded(rad(8.))
             .cursor(CursorStyle::PointingHand)
             .hover(|style| style.bg(ink(0.18)))
             .on_click(move |_, _, cx| {
@@ -165,7 +165,7 @@ impl Render for DesktopLyric {
                     .max_w(px(WIN_W - 40.))
                     .px_4()
                     .py_3()
-                    .rounded(px(16.))
+                    .rounded(rad(16.))
                     .bg(plate(self.hovered))
                     .child(
                         div()

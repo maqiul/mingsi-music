@@ -19,7 +19,7 @@ use crate::events::Playing;
 
 use super::cover::cover_mark;
 use super::tone::{muted_text, quality_badge};
-use super::{PLAYER_BAR, Shell};
+use super::{PLAYER_BAR, Shell, fs, rad};
 
 impl Shell {
     pub(super) fn player_bar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -82,12 +82,15 @@ impl Shell {
     /// 用户永远猜不到点下去会开出哪个。
     ///
     /// 宽度按内容走而不是钉死一格:钉死 300 时,短标题右边会留一大块空白,
-    /// 紧跟其后的收藏键看上去就像浮在半空。标题自己封顶到 240,长名字仍会截断。
+    /// 紧跟其后的收藏键看上去就像浮在半空。信息栏封顶到 320,长名字与长艺人表
+    /// 都在栏内截断,不许顶穿到收藏键那一片。
     pub(super) fn now_playing(&self, cx: &mut Context<Self>) -> AnyElement {
         let openable = self.state.playing.is_some() || !self.state.queue.items.is_empty();
         div()
             .id("now-playing-open")
-            .flex_none()
+            // 按内容走,但左半栏不够宽时允许缩。钉成 `flex_none` 的话,窗口一窄
+            // 整块就顶出去叠在收藏键与时间上。
+            .flex_initial()
             .flex()
             .flex_row()
             .items_center()
@@ -95,7 +98,7 @@ impl Shell {
             .min_w_0()
             .px_2()
             .py_1()
-            .rounded(px(8.))
+            .rounded(rad(8.))
             .when(openable, |d| {
                 d.cursor(CursorStyle::PointingHand)
                     .hover(|style| style.bg(theme::fill_quaternary()))
@@ -124,7 +127,7 @@ impl Shell {
                         .min_w_0()
                         .child(
                             div()
-                                .text_size(px(14.))
+                                .text_size(fs(14.))
                                 .text_color(theme::text_tertiary())
                                 .child("没有在播的曲目"),
                         )
@@ -156,11 +159,16 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap_0p5()
+                    // 栏子自己也得能缩。外层那块是缩了的,栏子若不写这一句就照内容的
+                    // 最大宽摆,块一缩它不缩,角标就此顶穿出灰底压在收藏键上——
+                    // 同色的药丸叠在同色的播放条上,看上去像被切掉了一截。
+                    // 栏子有了确定宽度,里头那行 `flex_1` 的艺人才拿得到可省的额度。
+                    .flex_initial()
                     .min_w_0()
-                    .max_w(px(240.))
+                    .max_w(px(320.))
                     .child(
                         div()
-                            .text_size(px(14.))
+                            .text_size(fs(14.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text_heading())
                             .whitespace_nowrap()
@@ -168,6 +176,8 @@ impl Shell {
                             .child(p.title.clone()),
                     )
                     .child(
+                        // 剩余全给艺人串,角标一颗不许被挤:长艺人表在这里断成省略号,
+                        // 而不是把角标顶出栏外。`min_w_0` 是艺人串能缩下去的前提。
                         div()
                             .flex()
                             .flex_row()
@@ -176,13 +186,19 @@ impl Shell {
                             .min_w_0()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(theme::text_tertiary())
                                     .whitespace_nowrap()
                                     .text_ellipsis()
                                     .child(p.artists.clone()),
                             )
-                            .child(Tag::new(badge).color(badge_color).bordered(false)),
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .child(Tag::new(badge).color(badge_color).bordered(false)),
+                            ),
                     ),
             )
             .into_any_element()

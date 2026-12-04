@@ -7,8 +7,9 @@
 //! **槽高与字号解耦**是这一套的地基:行的高度只由「有没有副行」决定,字号在槽内变。
 //! 一旦让字号决定槽高,累计偏移就得靠文本测量,而 gpui 不向外提供测字接口
 //! (`TextSystem::layout_line` 要自己拼 `FontRun`,不值得为排版背上它)。参考稿同样是
-//! 每行固定 48 + 每条副行 26,字号随焦点浮动,所以长句不会把后面的行推着抖。
+//! 每行固定 48 + 每条副行 26,所以长句不会把后面的行推着抖。
 
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use mingsi_proto::types::LyricLine;
@@ -24,17 +25,13 @@ const FOCUS_RATIO: f32 = 0.32;
 const FADE_TOP: f32 = 0.16;
 /// 下边缘渐隐带的高度比例。比上沿宽一点,因为下边接着播放条,切得急会更显眼。
 const FADE_BOTTOM: f32 = 0.20;
-/// 离焦点线多少像素内字号还在长。出了这个圈就一律基础字号。
-const SIZE_NEAR: f32 = 65.0;
-/// 靠近焦点最多大多少像素。
-const SIZE_GAIN: f32 = 8.0;
 
 /// 一行歌词占多大一块、字该画多大。`row` 是主行槽高,`sub` 是一条副行(译文或拼音)的槽高。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rhythm {
     pub row: f32,
     pub sub: f32,
-    /// 远离焦点时的字号。
+    /// 主行的字号。当前行也不另加尺寸,只有正在唱那一字会在它上面再大一号。
     pub base: f32,
     /// 副行字号。
     pub sub_size: f32,
@@ -294,14 +291,6 @@ pub fn row_alpha(
     (base * fade).clamp(0.0, 1.0)
 }
 
-/// 字号随离焦点的远近浮动:65px 内线性增长,最多加 8px,阶跃取半像素免得连续重排。
-/// 参考稿就是这么让当前行「浮起来」的,比只靠字重更看得出主次。
-pub fn near_font(center: f32, focus: f32, base: f32) -> f32 {
-    let distance = (center - focus).abs();
-    let near = (1.0 - distance / SIZE_NEAR).clamp(0.0, 1.0);
-    base + (SIZE_GAIN * near * 2.0).round() / 2.0
-}
-
 /// 当前行按「已经唱到哪儿」切成两段:返回整行文本与**已唱的字节数**。
 ///
 /// 拼的是 `words` 自己的文本,不按字符数去切 `line.text` —— 上游的分词粒度不一定是
@@ -328,6 +317,94 @@ pub fn karaoke(line: &LyricLine, active_word: Option<usize>) -> (String, usize) 
         return (line.text.clone(), len);
     }
     (text, sung)
+}
+
+/// 正在唱的那一字比同行其余字大多少像素。只加一档:一行里只有一个字在长,
+/// 大过了头整行会被挤得左右抖。
+const WORD_GAIN: f32 = 4.0;
+
+/// 一行里连续同字号同亮度的那一截词。视图一段一个 inline `div`,各带自己的 `size`。
+/// 不带 `Copy`:`Range` 只能 `Clone`。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Run {
+    /// 段在文本里的字节区间,恒落在字符边界上。
+    pub range: Range<usize>,
+    /// 这一段的字号,只有正在唱那一段加过一档。
+    pub size: f32,
+    /// 唱过了没有:唱过的染亮色,还没唱到的留暗色。
+    pub lit: bool,
+}
+
+/// 把一个可能落在字符中间的下标往前挪到最近的边界:`&text[a..b]` 切在 UTF-8 中间是直接 panic。
+/// 0 恒是边界,所以这个循环一定会停。
+fn boundary(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// 正在唱的那一字在 [`karaoke`] 拼出来的文本里占哪几个字节。
+///
+/// 走的是 `words` 自己的文本而不是 `line.text` 的下标:上游的分词粒度不一定是汉字,
+/// 两者的字节偏移并不保证相等。没有逐字轴、还没开口、或那一字是空串,都给 None。
+pub fn focus_span(line: &LyricLine, active: Option<usize>) -> Option<Range<usize>> {
+    let at = active?;
+    let mut start = 0usize;
+    for (ix, word) in line.words.iter().enumerate() {
+        let end = start + word.text.len();
+        if ix == at {
+            // 空串的字撑不出一段可看的文本,交给调用方退化成「只按颜色切」。
+            return (end > start).then_some(start..end);
+        }
+        start = end;
+    }
+    None
+}
+
+/// 当前行该拆成几段来画。
+///
+/// 拆段是因为 gpui 的 `HighlightStyle` 只有颜色、字重、斜体、底色,**没有 `font_size`**,
+/// 一个文本块内部改不了单个字的大小。拆到段而不是拆到字:除在唱那一段其余都是基础字号,
+/// 一行通常就三段(已唱 / 在唱 / 未唱),元素层数少一层,重排也少一处。
+///
+/// `focus` 是 None(没有逐字轴、还没开口、那一字是空串)时退成「已唱 / 未唱」两段。
+pub fn focus_runs(text: &str, sung: usize, focus: Option<Range<usize>>, base: f32) -> Vec<Run> {
+    let len = text.len();
+    let sung = boundary(text, sung);
+    // 两个切点:在唱那一字的头与尾。下标可能来自另一句(换歌的那一两帧,时钟还留着
+    // 上一首的句号),所以一律钳到「已唱」以内。
+    let (head, tail) = match focus {
+        Some(span) => {
+            let head = boundary(text, span.start).min(sung);
+            (head, boundary(text, span.end).clamp(head, sung))
+        }
+        None => (sung, sung),
+    };
+    let mut runs: Vec<Run> = Vec::new();
+    let mut from = 0usize;
+    // 按止点依次排开;空段不进,相邻同规格的并进上一段,于是 None 那一支正好合成两段。
+    for (to, size, lit) in [
+        (head, base, true),
+        (tail, base + WORD_GAIN, true),
+        (sung, base, true),
+        (len, base, false),
+    ] {
+        if to == from {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(last) if last.size == size && last.lit == lit => last.range.end = to,
+            _ => runs.push(Run {
+                range: from..to,
+                size,
+                lit,
+            }),
+        }
+        from = to;
+    }
+    runs
 }
 
 /// 桌面歌词那一横条要画的东西。

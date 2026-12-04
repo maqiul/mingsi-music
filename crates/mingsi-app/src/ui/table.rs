@@ -19,7 +19,7 @@ use super::icons::{Glyph, glyph, glyph_solid};
 use super::tone::{
     album_line, artists_line, duration_label, index_label, muted_text, played_label, source_badge,
 };
-use super::{MONO, RAD_CARD, wall_ms};
+use super::{MONO, RAD_CARD, fs, rad, wall_ms};
 
 impl Shell {
     pub(super) fn tracks(
@@ -55,7 +55,7 @@ impl Shell {
             .gap_4()
             .px_3()
             .h(px(64.))
-            .rounded(px(RAD_CARD))
+            .rounded(rad(RAD_CARD))
             .cursor(CursorStyle::PointingHand)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.send(
@@ -90,7 +90,7 @@ impl Shell {
                     .gap_0p5()
                     .child(
                         div()
-                            .text_size(px(15.))
+                            .text_size(fs(15.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if here {
                                 theme::primary()
@@ -103,7 +103,7 @@ impl Shell {
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(fs(12.))
                             .text_color(theme::text_tertiary())
                             .whitespace_nowrap()
                             .text_ellipsis()
@@ -254,7 +254,7 @@ impl Shell {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(7.))
+            .rounded(rad(7.))
             .cursor(CursorStyle::PointingHand)
             .hover(|style| style.bg(theme::fill_quaternary()))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -314,7 +314,7 @@ impl Shell {
                     .child(
                         div()
                             .font_family(MONO)
-                            .text_size(px(10.))
+                            .text_size(fs(10.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::white())
                             .child(label),
@@ -332,9 +332,9 @@ impl Shell {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(5.))
+            .rounded(rad(5.))
             .bg(theme::fill_quaternary())
-            .text_size(px(11.))
+            .text_size(fs(11.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme::text_secondary())
             .child(source_badge(source))

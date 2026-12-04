@@ -411,6 +411,8 @@ impl Player {
         }
         let first_source = refs[0].source.clone();
         let mut login_source: Option<String> = None;
+        // 「要登录」要连音源那句原因一起抄下来,否则上层只剩一个分类。
+        let mut login_reason: Option<String> = None;
         let mut first_err: Option<SourceError> = None;
         let mut any_registered = false;
 
@@ -427,8 +429,11 @@ impl Player {
                 Ok(pb) if !pb.url.trim().is_empty() => return Ok((src, pb)),
                 Ok(_) => {} // 地址为空,换下一个来源再试
                 Err(e) => {
-                    if matches!(e, SourceError::Login(_)) && login_source.is_none() {
+                    if let SourceError::Login(reason) = &e
+                        && login_source.is_none()
+                    {
                         login_source = Some(src.source.clone());
+                        login_reason = Some(reason.clone());
                     }
                     if first_err.is_none() {
                         first_err = Some(e);
@@ -437,8 +442,12 @@ impl Player {
             }
         }
 
-        if let Some(s) = login_source {
-            return Err(PlayerError::NeedsLogin(s));
+        if let Some(source_id) = login_source {
+            // 音源没说原因也不能空着:得留下一句用户能照着做的话。
+            let reason = login_reason
+                .filter(|r| !r.trim().is_empty())
+                .unwrap_or_else(|| "凭据已失效,请重新登录".to_string());
+            return Err(PlayerError::NeedsLogin { source_id, reason });
         }
         if !any_registered {
             return Err(PlayerError::SourceNotRegistered(first_source));
@@ -633,6 +642,15 @@ impl Player {
     }
 
     pub fn duration_secs(&self) -> Option<f64> {
+        // 解码器报出的真实总长优先。曲库那一条是平台元数据,实测会跟实物对不上;
+        // 拿它当分母,进度条就能在实物还没放完时一路冲到 100% 停在那儿。
+        if let Some(real) = self
+            .sink
+            .real_duration_secs()
+            .filter(|secs| secs.is_finite() && *secs > 0.0)
+        {
+            return Some(real);
+        }
         self.now_playing.as_ref().and_then(|n| n.duration_seconds)
     }
 

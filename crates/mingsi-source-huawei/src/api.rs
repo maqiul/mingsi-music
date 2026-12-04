@@ -76,6 +76,9 @@ const SCAN_HARD_LIMIT: usize = 10_000;
 const BULK_PAGE: usize = 999;
 /// 大页被拒时的退回尺寸,与 maxPageSize 一致。
 const FALLBACK_PAGE: usize = 50;
+/// 吃下业务失败码后「强制续一张 token 再重发」的冷却秒数。记的是敲过的时刻,
+/// 因此连败同样受它约束。
+const FORCE_RENEW_COOLDOWN_SECONDS: i64 = 600;
 
 /// 网络抽象。真实实现负责拼 Digest 头、发 TLS 请求;测试实现直接回预置 JSON。
 pub trait Http: Send + Sync {
@@ -273,8 +276,8 @@ pub struct HuaweiApi {
     http: Box<dyn Http>,
     base: String,
     store: Arc<SessionStore>,
-    /// 续期串行闸:多个业务线程同时发现 token 快死了,只该有一个真去敲 token 端点。
-    renewing: Mutex<()>,
+    /// 续期串行闸:上一次真去敲 token 端点的时刻,以及它留下的判决。
+    renewing: Mutex<RenewStamp>,
 }
 
 impl HuaweiApi {
@@ -289,7 +292,7 @@ impl HuaweiApi {
             http: Box::new(http),
             base: base.trim_end_matches('/').to_string(),
             store,
-            renewing: Mutex::new(()),
+            renewing: Mutex::new(RenewStamp::default()),
         }
     }
 
@@ -344,10 +347,7 @@ impl HuaweiApi {
             "queryWord": keyword,
             "start": start.to_string(),
         });
-        let resp = self
-            .http
-            .post_json(&self.url(SEARCH_PATH), &body, self.token().as_deref())?;
-        mapping::ensure_ok(&resp)?;
+        let resp = self.authed_ok(|| self.send_post(&self.url(SEARCH_PATH), &body))?;
         Ok(mapping::search_page_and_diagnostics(&resp, start))
     }
 
@@ -363,14 +363,7 @@ impl HuaweiApi {
             "contentType": "1",
             "qualityType": quality_type(quality),
         });
-        // 这一问带着 token,却不走 `music_post`,所以静默续期那一步原先被整段跳过。
-        // token 到期后 `store.token()` 照样原样发出去(它不看过期与否),而平台对这张死
-        // token 回的是业务码而不是 401 —— 只听放歌、不翻账号页的用法永远等不到有人换一张。
-        self.ensure_fresh();
-        let resp = self
-            .http
-            .post_json(&self.url(FILE_PATH), &body, self.token().as_deref())?;
-        mapping::ensure_ok(&resp)?;
+        let resp = self.authed_ok(|| self.send_post(&self.url(FILE_PATH), &body))?;
         mapping::to_playback(&resp, quality, song_id, expected_seconds)
     }
 
@@ -383,12 +376,7 @@ impl HuaweiApi {
             "contentType": "1",
             "qualityType": "1",
         });
-        // 与 `song_url` 同一端点、同一个理由:看一眼该不该悄悄换一张 token。
-        self.ensure_fresh();
-        let resp = self
-            .http
-            .post_json(&self.url(FILE_PATH), &body, self.token().as_deref())?;
-        mapping::ensure_ok(&resp)?;
+        let resp = self.authed_ok(|| self.send_post(&self.url(FILE_PATH), &body))?;
         let hit = mapping::lyric_hit(&resp);
 
         let mut failure: Option<SourceError> = None;
@@ -699,38 +687,79 @@ impl HuaweiApi {
 
     /// 账号 access_token → 音乐会话 token。
     pub fn login_ex(&self, access_token: &str) -> Result<Session, SourceError> {
+        self.login_ex_raw(access_token)
+            .map(|(session, _shape)| session)
+    }
+
+    /// 同上,另把响应的字段形状交出去(只有键名与长度,不含值),给登录验收留一条证据。
+    pub fn login_ex_raw(&self, access_token: &str) -> Result<(Session, String), SourceError> {
         let body = json!({ "accessToken": access_token });
         let resp = self
             .http
             .post_json(&self.url(LOGIN_EX_PATH), &body, None)
             .map_err(map_exchange_error)?;
+        let shape = mapping::shape(&resp);
         mapping::ensure_ok(&resp)?;
         let token = mapping::text(&resp, "token");
         let user = mapping::text(&resp, "snsUserID");
         match (token, user) {
-            (Some(token), Some(user)) => Ok(Session {
-                token,
-                sns_user_id: user,
-                expire_time: mapping::text(&resp, "expireTime").unwrap_or_default(),
-                ..Default::default()
-            }),
+            (Some(token), Some(user)) => Ok((
+                Session {
+                    token,
+                    sns_user_id: user,
+                    expire_time: mapping::text(&resp, "expireTime").unwrap_or_default(),
+                    ..Default::default()
+                },
+                shape,
+            )),
             _ => Err(SourceError::Protocol("音乐会话响应字段不完整".to_string())),
         }
     }
 
-    /// 音乐 token 到期后的自救:刷一次账号令牌,再拿它换一张新的音乐 token。
-    ///
-    /// 平台轮换出了新的 `refresh_token` 就用新的,没给就沿用手上那枚——
-    /// 把它弄丢等于把用户下一次自救的机会一并烧掉。
+    /// 自救的两级台阶,先便宜后昂贵:第一级拿账号 `access_token` 再走一次 `loginEx`(不碰
+    /// OAuth),第二级拿 `refresh_token` 换一张新账号票。第二级在本客户端基本走不通:
+    /// `grant_type=refresh_token` 那一支平台硬要 `client_secret`(实测 HTTP 400 +
+    /// error 1101「missing required parameter: client_secret」),公开客户端没有它。
     pub fn renew_session(&self, current: &Session) -> Result<Session, SourceError> {
-        if current.refresh_token.is_empty() {
-            return Err(SourceError::Login(
-                "登录已到期,且无法自动续期,请重新登录".to_string(),
-            ));
+        // 平台把重铸拒了才值得再花下一级;真的只是网络抖一下,不能推成凭据死了。
+        let mut why = String::new();
+        if !current.access_token.is_empty() {
+            match self.login_ex(&current.access_token) {
+                // 只重铸了音乐票,账号那两张原样抄过来。
+                Ok(mut next) => {
+                    next.access_token = current.access_token.clone();
+                    next.access_expire_at = current.access_expire_at;
+                    next.refresh_token = current.refresh_token.clone();
+                    next.refresh_expire_at = current.refresh_expire_at;
+                    return Ok(next);
+                }
+                Err(e @ SourceError::Login(_)) => why = e.to_string(),
+                // 死票未必要当面说 990006:万金油 990000,以及 token 那一路被
+                // `map_exchange_error` 改写成 Transient 的 401,说的都是同一件事。
+                Err(
+                    e @ (SourceError::Other(_)
+                    | SourceError::Protocol(_)
+                    | SourceError::Transient(_)),
+                ) => why = e.to_string(),
+                Err(e) => return Err(e),
+            }
         }
-        let fresh = self.refresh_account_token(&current.refresh_token)?;
+        if current.refresh_token.is_empty() {
+            return Err(SourceError::Login("自动续期没成,请重新登录".to_string()));
+        }
+        let fresh = match self.refresh_account_token(&current.refresh_token) {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                let reason = if why.is_empty() { e.to_string() } else { why };
+                return Err(SourceError::Login(format!(
+                    "自动续期没成({reason}),请重新登录"
+                )));
+            }
+        };
         let mut next = self.login_ex(&fresh.access_token)?;
         next.access_token = fresh.access_token.clone();
+        next.access_expire_at = fresh.access_expire_at;
+        // 平台轮换出了新的 `refresh_token` 就用新的,没给就沿用手上那枚,不能把它弄丢。
         next.refresh_token = if fresh.refresh_token.is_empty() {
             current.refresh_token.clone()
         } else {
@@ -748,29 +777,102 @@ impl HuaweiApi {
     ///
     /// 换不成绝不拦这次请求——拿旧 token 再撞一次,平台说没授权再标过期,比在这里替它做主更准。
     fn ensure_fresh(&self) {
-        if !self.renewal_due(Utc::now()) {
-            return;
+        if self.renewal_due(Utc::now()) {
+            let _ = self.renew_now();
         }
-        let _guard = self.renewing.lock().unwrap_or_else(|e| e.into_inner());
-        // 排队那一会儿可能已经有人换好了,别再去白消耗一枚 refresh_token。
+    }
+
+    /// 不管 token 自己声称的寿命,硬去换一张。四种下场见 [`Renew`]。
+    ///
+    /// 先占锁再复核:排队那一会儿可能已经有人换好了。
+    fn renew_now(&self) -> Renew {
+        let mut guard = self.renewing.lock().unwrap_or_else(|e| e.into_inner());
         let now = Utc::now();
+        if guard.at != 0 && now.timestamp() - guard.at < FORCE_RENEW_COOLDOWN_SECONDS {
+            // 冷却期内沿用上一次的判决:刚被当面判死的凭据,不能因为轮到下一首就改口成业务码。
+            return match &guard.refusal {
+                None => Renew::Busy,
+                Some(reason) => Renew::Dead(SourceError::Login(reason.clone())),
+            };
+        }
         let Some(current) = self.store.session().filter(|s| s.usable()) else {
-            return;
+            return Renew::Unarmed;
         };
-        if !(current.needs_renewal(now) && current.can_refresh(now)) {
-            return;
+        if !current.can_renew(now) {
+            return Renew::Unarmed;
         }
-        if let Ok(fresh) = self.renew_session(&current) {
+        *guard = RenewStamp {
+            at: now.timestamp(),
+            refusal: None,
+        };
+        match self.renew_session(&current) {
             // revision 归零是在如实说「内存这份宿主还没拿到」,等宿主下一次要状态时补写。
-            self.store.set(Some(fresh), 0);
+            Ok(fresh) => {
+                self.store.set(Some(fresh), 0);
+                Renew::Got
+            }
+            Err(e) => {
+                // 只有平台当面判死那一句才留档:网络抖过一声不算凭据的下场。
+                if let SourceError::Login(reason) = &e {
+                    guard.refusal = Some(reason.clone());
+                    // 续期被当面判死,登录态一并标过期。
+                    self.store.mark_expired();
+                }
+                Renew::Dead(e)
+            }
         }
+    }
+
+    /// 带凭据的一问,外加一次自救。
+    ///
+    /// 平台对一张已经作废的音乐 token 回的是业务码 990000「System error!」而不是 401
+    /// (实测:同一问去掉 token 反倒 000000 出结果),所以业务失败码不能只当作
+    /// 「这一问本身不合」:先换一张 token 原样重发一遍。
+    ///
+    /// 重发只有一次,且只在真换上了一张新 token 之后。
+    fn authed_ok<F>(&self, mut send: F) -> Result<Value, SourceError>
+    where
+        F: FnMut() -> Result<Value, SourceError>,
+    {
+        self.ensure_fresh();
+        let first = send()?;
+        match mapping::ensure_ok(&first) {
+            Ok(()) => Ok(first),
+            // 匿名也能读的一问吃业务码,与凭据无关。
+            Err(err @ SourceError::Other(_)) if self.token().is_some() => match self.renew_now() {
+                Renew::Got => {
+                    let second = send()?;
+                    mapping::ensure_ok(&second)?;
+                    Ok(second)
+                }
+                // 要么刚敲成过一轮,要么压根没得自救:不替平台猜原因,业务码原样留着。
+                Renew::Busy | Renew::Unarmed => Err(err),
+                // 授权端点说这张票不行:报成登录问题,引擎才会停下而不是逐首撞完队列。
+                Renew::Dead(e) => Err(e),
+            },
+            Err(err) => Err(err),
+        }
+    }
+
+    /// 发一次带当前 token 的 POST。401/403 一律盖过期戳。
+    fn send_post(&self, url: &str, body: &Value) -> Result<Value, SourceError> {
+        self.http
+            .post_json(url, body, self.token().as_deref())
+            .inspect_err(|e| self.flag_if_unauthorized(e))
+    }
+
+    /// 发一次带当前 token 的 GET。
+    fn send_get(&self, url: &str) -> Result<Value, SourceError> {
+        self.http
+            .get_json(url, self.token().as_deref())
+            .inspect_err(|e| self.flag_if_unauthorized(e))
     }
 
     /// 手上这份会话是不是既该续又续得动。无会话时当然不必说。
     fn renewal_due(&self, now: DateTime<Utc>) -> bool {
         self.store
             .session()
-            .is_some_and(|s| s.needs_renewal(now) && s.can_refresh(now))
+            .is_some_and(|s| s.needs_renewal(now) && s.can_renew(now))
     }
 
     /// 会话是否真能读到该账号的数据。
@@ -825,24 +927,12 @@ impl HuaweiApi {
     fn music_post(&self, path: &str, body: &Value) -> Result<Value, SourceError> {
         // 先确认账号态:无会话时根本不该发请求。
         self.require_user()?;
-        self.ensure_fresh();
-        let resp = self
-            .http
-            .post_json(&self.url(path), body, self.token().as_deref())
-            .inspect_err(|e| self.flag_if_unauthorized(e))?;
-        mapping::ensure_ok(&resp)?;
-        Ok(resp)
+        self.authed_ok(|| self.send_post(&self.url(path), body))
     }
 
     fn music_get(&self, path_and_query: &str) -> Result<Value, SourceError> {
         self.require_user()?;
-        self.ensure_fresh();
-        let resp = self
-            .http
-            .get_json(&self.url(path_and_query), self.token().as_deref())
-            .inspect_err(|e| self.flag_if_unauthorized(e))?;
-        mapping::ensure_ok(&resp)?;
-        Ok(resp)
+        self.authed_ok(|| self.send_get(&self.url(path_and_query)))
     }
 
     /// 匿名 GET。运营与元数据那一组端点公开可读,所以既不要求会话也不带 token。
@@ -917,8 +1007,12 @@ fn favorite_body(user_id: &str, start: usize, limit: u32, types: &[i32]) -> Valu
 pub struct AccountTokens {
     pub access_token: String,
     pub refresh_token: String,
+    /// 账号 `access_token` 自己的到期时刻(unix 秒)。0 = 响应没给,当作未知。
+    pub access_expire_at: i64,
     /// `refresh_token` 的到期时刻(unix 秒)。0 = 响应没给,当作未知。
     pub refresh_expire_at: i64,
+    /// 响应里出现了哪些字段(键名 + 长度,不含值)。只为验收而留,不跟着会话落盘。
+    pub shape: String,
 }
 
 /// 两份都是真凭据,`{:?}` 一律闭嘴——协议 §6.2 不准 token 顺着日志漏出去。
@@ -929,7 +1023,7 @@ impl std::fmt::Debug for AccountTokens {
 }
 
 /// 读 token 端点的 JSON。这一路返的是 OAuth 原形字段,没有 `result.resultCode` 可看。
-/// `refresh_expires_in` 平台既可能给数字也可能给字符串,两种都接。
+/// 两个 `*_expires_in` 平台既可能给数字也可能给字符串,两种都接。
 fn parse_account_tokens(resp: &Value) -> Result<AccountTokens, SourceError> {
     let seconds = |key: &str| -> Option<i64> {
         match resp.get(key) {
@@ -951,9 +1045,14 @@ fn parse_account_tokens(resp: &Value) -> Result<AccountTokens, SourceError> {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string(),
+        access_expire_at: seconds("expires_in")
+            .map(|left| Utc::now().timestamp() + left)
+            .unwrap_or(0),
         refresh_expire_at: seconds("refresh_expires_in")
             .map(|left| Utc::now().timestamp() + left)
             .unwrap_or(0),
+        // 顺手记下响应里出现了哪些字段,具体为什么看 [`mapping::shape`] 那段。
+        shape: mapping::shape(resp),
     })
 }
 
@@ -988,6 +1087,29 @@ fn clamp_limit(limit: u32) -> u32 {
         n if n > 50 => 50,
         n => n,
     }
+}
+
+/// 上一次真去敲授权端点的时刻与下场。光记时刻只能挡住连败,挡不住分类:
+/// 冷却期里撞进来的下一首,得知道上一次是换到了新票还是被当面判死。
+#[derive(Default)]
+struct RenewStamp {
+    /// 敲的时刻(unix 秒)。0 = 从没敲过。
+    at: i64,
+    /// 平台当面说的那句话。`None` = 敲成了,或者压根没敲过。
+    refusal: Option<String>,
+}
+
+/// 一次强制续期的下场。只给内部用,所以不进任何公开类型。
+enum Renew {
+    /// 换上了一张新 token,值得把刚才那一问原样重发。
+    Got,
+    /// 冷却期内刚敲过,不重复敲。
+    Busy,
+    /// 没有续期的余地(无会话,账号票与 `refresh_token` 两样都没拿着)。只说明救不了,
+    /// 不反证凭据死了,所以不改动原错。
+    Unarmed,
+    /// 真去敲了而被拒:交出去的错误应当是「要登录」那一类。
+    Dead(SourceError),
 }
 
 /// 把宿主传来的清晰度字符串映射到验证过的 qualityType。只认无损关键词,否则 standard。
@@ -1527,12 +1649,21 @@ mod tests {
             at,
             AccountTokens {
                 access_token: "at-1".into(),
+                shape: "access_token=str(4)".into(),
                 ..Default::default()
             }
         );
         let session = api.login_ex(&at.access_token).unwrap();
         assert_eq!(session.sns_user_id, "u9");
         assert_eq!(session.account_key(), "huawei:u9");
+        // 形状那一栏只给键名与长度,凭据本身一个字符都不许进去。
+        let (_, music_shape) = api.login_ex_raw(&at.access_token).unwrap();
+        assert!(
+            !music_shape.contains("\"mt\""),
+            "token 值不得出现在形状里: {music_shape}"
+        );
+        // 负载挂在 `result` 底下,形状就得把嵌套的键名一并报出来,不然这一眼观测什么都没看到。
+        assert!(music_shape.contains("result.token=str(2)"), "{music_shape}");
 
         // 授权页带了 access_type=offline,这一路就该能拿到续期的本钱。
         let offline = api_with(
@@ -1833,5 +1964,242 @@ mod tests {
 
         let err = api.renew_session(&store.session().unwrap()).unwrap_err();
         assert!(matches!(err, SourceError::Login(_)), "{err:?}");
+    }
+
+    /// 按「送出去的是哪一张音乐 token」决定成败的假网络。
+    ///
+    /// 照的是实测形态:作废的音乐 token 请求 `file` 回的是业务码 990000 而不是 401;账号
+    /// `access_token` 死了时 `loginEx` 会当面拒掉,说法可能是 990006 也可能只是万金油 990000。
+    /// `post_form` 一律挂不上:有人去敲 OAuth 刷新那一支就当场暴露。
+    struct TicketAware {
+        /// `Some` = 账号票也死了,`loginEx` 拿 (业务码,原话) 当面拒掉这张票。
+        account_refusal: Option<(&'static str, &'static str)>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Http for TicketAware {
+        fn post_json(
+            &self,
+            url: &str,
+            _body: &Value,
+            token: Option<&str>,
+        ) -> Result<Value, SourceError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("{url}|{}", token.unwrap_or("-")));
+            match url {
+                FILE_PATH => {
+                    if token == Some("new") {
+                        return Ok(ok_envelope(json!({
+                            "fileURL": "https://p1.dbankcdn.cn/a.m4a",
+                            "duration": "200",
+                        })));
+                    }
+                    Ok(json!({ "result": {
+                        "resultCode": "990000",
+                        "resultMessage": "System error!",
+                    } }))
+                }
+                LOGIN_EX_PATH => {
+                    if let Some((code, message)) = self.account_refusal {
+                        return Ok(json!({ "result": {
+                            "resultCode": code,
+                            "resultMessage": message,
+                        } }));
+                    }
+                    Ok(ok_envelope(json!({
+                        "token": "new",
+                        "snsUserID": "u1",
+                        "expireTime": stamp_from_now(7 * 24 * 3600),
+                    })))
+                }
+                _ => Err(SourceError::NotFound(format!("夹具无 {url}"))),
+            }
+        }
+        fn get_json(&self, url: &str, _token: Option<&str>) -> Result<Value, SourceError> {
+            Err(SourceError::NotFound(format!("夹具不接 GET {url}")))
+        }
+        fn post_form(&self, _url: &str, _form: &[(String, String)]) -> Result<Value, SourceError> {
+            Err(SourceError::NotFound("夹具不接 OAuth 刷新".to_string()))
+        }
+        fn get_text(&self, _url: &str) -> Result<String, SourceError> {
+            Err(SourceError::NotFound("夹具不下载文本".to_string()))
+        }
+    }
+
+    /// 会话:音乐票写着六天后,账号票写着刚领不久。
+    fn ticket_store(account_left: i64) -> Arc<SessionStore> {
+        let store = Arc::new(SessionStore::new());
+        store.set(
+            Some(Session {
+                token: "old".into(),
+                sns_user_id: "u1".into(),
+                expire_time: stamp_from_now(6 * 24 * 3600),
+                access_token: "at-1".into(),
+                access_expire_at: Utc::now().timestamp() + account_left,
+                // 留着 `refresh_token` 才能验「第一级不行会去试第二级」。
+                refresh_token: "rt-1".into(),
+                ..Default::default()
+            }),
+            4,
+        );
+        store
+    }
+
+    /// 吃下一次业务码 → 换一张票 → 原样重发,三件事必须连成一圈。
+    #[test]
+    fn a_business_code_buys_one_renewal_and_a_replay() {
+        let store = ticket_store(86_400);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = HuaweiApi::with_base(
+            TicketAware {
+                account_refusal: None,
+                calls: calls.clone(),
+            },
+            "",
+            store.clone(),
+        );
+
+        let playback = api.song_url("C001", "standard", None).unwrap();
+        assert!(playback.url.contains("dbankcdn.cn"), "重发之后得真取出流");
+        assert_eq!(store.token().as_deref(), Some("new"), "重发之前先把票换掉");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                format!("{FILE_PATH}|old"),
+                format!("{LOGIN_EX_PATH}|-"),
+                format!("{FILE_PATH}|new"),
+            ],
+            "顺序得是「先吃一次拒绝,再换票,再重发」,而且换票只走 loginEx"
+        );
+    }
+
+    /// 账号票的钟一响就该提前换票,一次拒绝都不必让用户吃到。
+    #[test]
+    fn the_account_token_clock_is_the_one_that_drives_renewal() {
+        // 音乐票还剩六天,账号票只剩五分钟:该动身的是后一张。
+        let store = ticket_store(300);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = HuaweiApi::with_base(
+            TicketAware {
+                account_refusal: None,
+                calls: calls.clone(),
+            },
+            "",
+            store.clone(),
+        );
+
+        api.song_url("C001", "standard", None).unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![format!("{LOGIN_EX_PATH}|-"), format!("{FILE_PATH}|new")],
+            "提前续上了就不该先吃一发 990000"
+        );
+    }
+
+    /// 授权端点说这张账号票不行:报出来的该是「整条队列一起坏」,而且只敲一次。
+    #[test]
+    fn a_dead_account_token_is_reported_as_a_login_problem() {
+        let store = ticket_store(86_400);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = HuaweiApi::with_base(
+            TicketAware {
+                account_refusal: Some(("990006", "User Authenticate failed : User token expired!")),
+                calls: calls.clone(),
+            },
+            "",
+            store.clone(),
+        );
+
+        let first = api.song_url("C001", "standard", None).unwrap_err();
+        let text = first.to_string();
+        assert!(matches!(first, SourceError::Login(_)), "{text}");
+        assert!(text.contains("请重新登录"), "刷不动就得如实指路: {text}");
+        // 带上 990006 才能证明两级都真走过了:先被 loginEx 当面拒,再才去碰刷新那一支。
+        assert!(text.contains("990006"), "得把平台的判决一并带出来: {text}");
+        assert_eq!(
+            store.token().as_deref(),
+            Some("old"),
+            "换不成别把旧票弄丢了"
+        );
+
+        // 第二首:冷却没到,不该再敲授权端点;上一次那句判决还作数,不能改口报业务码。
+        let second = api.song_url("C002", "standard", None).unwrap_err();
+        assert!(
+            matches!(second, SourceError::Login(_)),
+            "刚被判死的票不能到第二首就改口成坏歌: {second}"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                format!("{FILE_PATH}|old"),
+                format!("{LOGIN_EX_PATH}|-"),
+                format!("{FILE_PATH}|old"),
+            ],
+            "第二轮只许多打一枪业务请求,不许再敲 loginEx"
+        );
+    }
+
+    /// 平台不认账时只回一句万金油 990000 的那一种死法:一样得说成「要登录」。
+    ///
+    /// 实测碰上的就是这个形态:校验过得,票面写着七天,取流却全被 990000 挡住。
+    #[test]
+    fn a_generic_refusal_from_login_ex_is_still_a_login_problem() {
+        let store = ticket_store(86_400);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = HuaweiApi::with_base(
+            TicketAware {
+                account_refusal: Some(("990000", "System error!")),
+                calls: calls.clone(),
+            },
+            "",
+            store.clone(),
+        );
+
+        let err = api.song_url("C001", "standard", None).unwrap_err();
+        let text = err.to_string();
+        assert!(matches!(err, SourceError::Login(_)), "{text}");
+        assert!(text.contains("990000"), "重铸被拒那句得带出来: {text}");
+        assert!(text.contains("请重新登录"), "得给用户一条出路: {text}");
+        assert!(store.expired(), "取流与重铸一起被拒,登录态就该标上过期");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![format!("{FILE_PATH}|old"), format!("{LOGIN_EX_PATH}|-")],
+            "自救认输了就不该再拿同一张废票重发一次"
+        );
+
+        // 下一首:冷却期内不再敲授权端点,判决也不改口。
+        let second = api.song_url("C002", "standard", None).unwrap_err();
+        assert!(
+            matches!(second, SourceError::Login(_)),
+            "上一首刚被判死,这一首跟着一起停: {second}"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                format!("{FILE_PATH}|old"),
+                format!("{LOGIN_EX_PATH}|-"),
+                format!("{FILE_PATH}|old"),
+            ],
+            "第二轮只许重发一次取流"
+        );
+    }
+
+    /// 没有自救本钱的老快照:业务码就是业务码,不替平台改判成登录问题。
+    #[test]
+    fn a_refusal_with_no_way_to_renew_stays_a_business_code() {
+        let api = signed_api(vec![(
+            FILE_PATH,
+            json!({ "result": { "resultCode": "990000", "resultMessage": "System error!" } }),
+        )]);
+        let err = api.song_url("C001", "standard", None).unwrap_err();
+        match err {
+            SourceError::Other(text) => {
+                assert!(text.contains("990000"), "{text}");
+                assert!(text.contains("System error!"), "平台原话得带上: {text}");
+            }
+            other => panic!("救不了不等于凭据死了: {other:?}"),
+        }
     }
 }

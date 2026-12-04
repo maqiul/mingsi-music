@@ -25,9 +25,10 @@ pub enum PlayerError {
     /// 需要的音源没注册进编排器。
     #[error("音源 `{0}` 未注册")]
     SourceNotRegistered(String),
-    /// 需要登录才能播(解析时命中 Login 类错误)。
-    #[error("音源 `{0}` 需要登录后才能播放")]
-    NeedsLogin(String),
+    /// 需要登录才能播(解析时命中 Login 类错误)。`reason` 抄的是音源原话:只报「需要登录」
+    /// 分不出是压根没登录过还是票已作废。
+    #[error("音源 `{source_id}` 需要登录后才能播放: {reason}")]
+    NeedsLogin { source_id: String, reason: String },
     /// 队列为空却要求播放。
     #[error("队列为空")]
     QueueEmpty,

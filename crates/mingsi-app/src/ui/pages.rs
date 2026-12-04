@@ -17,7 +17,7 @@ use super::buttons::Tool;
 use super::icons::Glyph;
 use super::signals::notice_of;
 use super::tone::{eyebrow, muted_text, spaced, tone_bg, tone_color};
-use super::{MONO, RAD_CTRL};
+use super::{MONO, RAD_CTRL, fs, rad};
 
 impl Shell {
     pub(super) fn content(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -97,7 +97,7 @@ impl Shell {
             .flex_row()
             .items_center()
             .gap_2p5()
-            .rounded(px(RAD_CTRL))
+            .rounded(rad(RAD_CTRL))
             .bg(tone_bg(tone))
             .text_color(tone_color(tone))
             .text_sm()
@@ -135,21 +135,21 @@ impl Shell {
             .child(
                 div()
                     .font_family(MONO)
-                    .text_size(px(11.))
+                    .text_size(fs(11.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(muted_text())
                     .child(spaced(eyebrow(tab))),
             )
             .child(
                 div()
-                    .text_size(px(28.))
+                    .text_size(fs(28.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme::text_heading())
                     .child(title.to_string()),
             )
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(fs(13.))
                     .text_color(theme::text_tertiary())
                     .child(meta),
             )
@@ -171,7 +171,7 @@ impl Shell {
             .pb_2()
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(fs(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text_heading())
                     .child(left),
@@ -333,7 +333,7 @@ impl Shell {
             .pb_2()
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(fs(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text_heading())
                     .child(count),

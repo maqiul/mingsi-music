@@ -16,7 +16,7 @@ use crate::state::Tab;
 use super::Shell;
 use super::cover::cover_mark;
 use super::tone::muted_text;
-use super::{MONO, RAD_CARD};
+use super::{MONO, RAD_CARD, rad};
 
 impl Shell {
     pub(super) fn playlist_cards(
@@ -45,7 +45,7 @@ impl Shell {
                 .flex_col()
                 .gap_2()
                 .p_2()
-                .rounded(px(RAD_CARD))
+                .rounded(rad(RAD_CARD))
                 .cursor(CursorStyle::PointingHand)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.picker_row = None;

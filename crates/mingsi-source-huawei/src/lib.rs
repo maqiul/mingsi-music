@@ -10,10 +10,15 @@
 //! - 业务域 `https://api-drcn.music.dbankcloud.cn`,`POST` + JSON(个别详情走 `GET`),成功要求
 //!   HTTP 2xx 且 `result.resultCode == "000000"`;顶层出现非空 `error` 亦按失败处理。
 //! - 请求带 `Authorization: Digest username=app-music-baseline, nonce, created[, token]`。
-//!   **只有搜索与收录歌单详情是匿名的**,取流、歌词、收藏、歌单列表、历史都要音乐会话 token;
-//!   token 来自 [`HuaweiSource::auth_login`] 的 OAuth/PKCE 流程,由宿主会话存储持久化。
+//!   搜索与收录歌单详情匿名可用;**取流不强制带票**——实测不带 token 照样 `000000`,
+//!   却只下发 `auditionTime=30000` 那 30 秒试听,`qualityType=3` 则回 `142400`(只让 VIP 取)。
+//!   收藏、歌单列表、历史要音乐会话 token;token 来自 [`HuaweiSource::auth_login`]
+//!   的 OAuth/PKCE 流程,由宿主会话存储持久化。
 //! - 登录链路:`hms://redirect_uri` 回调 → 授权码换账号 `access_token` →
 //!   `userinfo/loginex` 换音乐会话 → 一次收藏读请求验证会话可用。
+//! - **票的真实寿命是账号票那一小时,不是 loginEx 报的七天**:账号票一过,业务端点
+//!   一律回 `990000`,`loginEx` 回 `990006`。拿 `refresh_token` 换新账号票那一路平台
+//!   硬要 `client_secret`(实测 400 + error 1101),公开客户端没带着它——到点只能重登。
 //! - 字段归一:`contentID|contentId|songCode`、`contentName|songName`、`artistNamePairs`、
 //!   `albumNamePair`、`picture.{big,middle,small}ImgURL`、`duration`(秒,常为字符串);
 //!   `contentExInfo` 是二次编码 JSON 字符串,数字多为字符串,缺失/畸形一律视为未知不默认 0。
@@ -37,8 +42,8 @@
 //! - [`hmrc`] 解析华为自成的逐字时间轴格式,产出协议统一的 [`LyricLine`](mingsi_proto::types::LyricLine)。
 //! - LRC 解析与译文对齐复用 `mingsi-lyrics`,不在本 crate 重造时间轴。
 //!
-//! ⚠️ 字段与流程已对齐参考实现,但**未对生产服务做过在线验收**:免登录能取到哪些曲目、
-//! 生产环境 `file/bycontentcode` 实际下发的歌词字段组合、登录链路的真实响应,
+//! ⚠️ 字段与流程已对齐参考实现;取流与登录的**失败码**已拿只读探针对着生产服务实测过
+//! (就是上面那两条),但完整播放链路到底下发了哪些字段、免登录能取到哪些曲目,
 //! 仍需在联网环境用真实响应回归。
 //!
 //! 播放地址(`resolve` 的返回)与音乐 token 只在线传给宿主,绝不落库、不进日志(协议 §6.2)。

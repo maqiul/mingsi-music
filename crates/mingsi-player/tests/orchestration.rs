@@ -261,7 +261,13 @@ fn all_sources_login_reports_needs_login() {
     p.set_queue(&[rid], 0).unwrap();
 
     match p.play_current() {
-        Err(mingsi_player::PlayerError::NeedsLogin(s)) => assert_eq!(s, "srcA"),
+        Err(mingsi_player::PlayerError::NeedsLogin { source_id, reason }) => {
+            assert_eq!(source_id, "srcA");
+            // 音源那句原话得跟到界面上,不能只剩一个分类。
+            assert_eq!(reason, "请先登录");
+            let text = mingsi_player::PlayerError::NeedsLogin { source_id, reason }.to_string();
+            assert!(text.contains("srcA") && text.contains("请先登录"), "{text}");
+        }
         other => panic!("期望 NeedsLogin,实际 {other:?}"),
     }
 }
@@ -733,4 +739,66 @@ fn restored_queue_keeps_order_and_current() {
     assert_eq!(p.current_index(), None);
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 只多报一个「解码器算出的真实总长」,其余全按最简实现走。
+struct LongSink {
+    position: f64,
+    real: Option<f64>,
+}
+
+impl AudioSink for LongSink {
+    fn load(&mut self, _t: &StreamTarget) {
+        self.position = 0.0;
+    }
+    fn play(&mut self) {}
+    fn pause(&mut self) {}
+    fn stop(&mut self) {}
+    fn seek(&mut self, secs: f64) {
+        self.position = secs.max(0.0);
+    }
+    fn set_volume(&mut self, _v: f32) {}
+    fn position_secs(&self) -> f64 {
+        self.position
+    }
+    fn state(&self) -> SinkState {
+        SinkState::Playing
+    }
+    fn real_duration_secs(&self) -> Option<f64> {
+        self.real
+    }
+}
+
+/// 平台元数据与实物对不上时,分母得跟着实物走。
+#[test]
+fn the_decoded_length_beats_the_platform_metadata() {
+    let build = |real: Option<f64>| {
+        let lib = Library::open_in_memory().unwrap();
+        let rid = lib.upsert_track(&track("s", "a", "现场版")).unwrap();
+        let mut fs = FakeSource::new("s");
+        fs.urls.insert("a".into(), "ua".into());
+        let mut p = Player::with_sink(
+            lib,
+            Box::new(LongSink {
+                position: 0.0,
+                real,
+            }),
+        );
+        p.register_source(Arc::new(fs));
+        p.set_queue(&[rid], 0).unwrap();
+        p.play_current().unwrap();
+        p.seek(400.0);
+        p
+    };
+    // `track()` 那条元数据是 180s,实物 469s:按元数据算,进度条早就顶死在 100% 了。
+    let p = build(Some(469.0));
+    assert_eq!(p.duration_secs(), Some(469.0), "解码器报过长度就以它为准");
+    let f = p.fraction();
+    assert!(
+        (f - 400.0 / 469.0).abs() < 0.01,
+        "分母换了,进度才不至于顶死: {f}"
+    );
+    // 解码器没报数(设备没起来、格式解不了):退回元数据,不能当成没时长。
+    let p = build(None);
+    assert_eq!(p.duration_secs(), Some(180.0), "拿不到真实总长就退回元数据");
 }

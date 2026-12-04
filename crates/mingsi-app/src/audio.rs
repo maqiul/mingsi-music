@@ -602,6 +602,8 @@ struct Shared {
     failed: AtomicBool,
     /// 解码线程还活着。死了以后 seek 就只能重开一轨(单曲循环播完再切靠它)。
     alive: AtomicBool,
+    /// 解码器从容器头报出的真实总长,按位存的 f64;0 = 还不知道。
+    real_secs: AtomicU64,
     created: Instant,
 }
 
@@ -624,6 +626,7 @@ impl Shared {
                 appended: AtomicBool::new(false),
                 failed: AtomicBool::new(false),
                 alive: AtomicBool::new(true),
+                real_secs: AtomicU64::new(0),
                 created: Instant::now(),
             },
             rx,
@@ -682,6 +685,23 @@ impl Shared {
 
     fn rate(&self) -> u32 {
         self.rate.load(Ordering::Acquire).max(1)
+    }
+
+    /// 记下解码器报出的真实总长。平台的元数据会说谎(实测有一首现场版报 320s、实物放到 469s),
+    /// 容器头里那一个才是听得到的长度。不合理的数一律不记,宁可让上层退回元数据。
+    fn set_real_secs(&self, secs: f64) {
+        if secs.is_finite() && secs > 0.0 {
+            self.real_secs.store(secs.to_bits(), Ordering::Release);
+        }
+    }
+
+    fn real_secs(&self) -> Option<f64> {
+        let bits = self.real_secs.load(Ordering::Acquire);
+        if bits == 0 {
+            return None;
+        }
+        let secs = f64::from_bits(bits);
+        secs.is_finite().then_some(secs)
     }
 
     /// 解码器报出真实声道数后重建样本环:环按错的声道数记账,放出来的就是声道错位的糊声。
@@ -899,6 +919,8 @@ fn serve(
     .map_err(|e| format!("开流失败:{e}"))?;
     let total = reader.total();
     let mut decoder = build_decoder(reader, total, hint)?;
+    // 容器头里的真实长度:进度条的分母得跟着实物走,不能拿平台那句元数据当数。
+    shared.set_real_secs(decoder.total_duration().map_or(0.0, |d| d.as_secs_f64()));
     if shared.cancelled() {
         return Ok(());
     }
@@ -1163,6 +1185,11 @@ impl AudioSink for RodioSink {
 
     fn state(&self) -> SinkState {
         self.state
+    }
+
+    fn real_duration_secs(&self) -> Option<f64> {
+        // 解码线程还没建好解码器时这里是 `None`,上层因此接着用曲库那一条。
+        self.shared.real_secs()
     }
 
     fn is_finished(&self) -> bool {
@@ -1459,6 +1486,20 @@ mod tests {
         shared.give_up();
         assert_eq!(shared.phase(), Phase::GivenUp);
         assert!(shared.drained(), "作废的一路不该还占着在播");
+    }
+
+    #[test]
+    fn the_decoded_length_starts_unknown_and_rejects_bad_numbers() {
+        // 进度条的分母只有一个来源可信:解码器从容器头报出的那一个。
+        let shared = fresh();
+        assert_eq!(shared.real_secs(), None, "解码器还没建好,不该瞎报一个总长");
+        shared.set_real_secs(469.2);
+        assert_eq!(shared.real_secs(), Some(469.2));
+        // 坏数一律不收:已经记下的那一个不能被冲掉,上层宁可退回元数据。
+        shared.set_real_secs(0.0);
+        shared.set_real_secs(-3.0);
+        shared.set_real_secs(f64::NAN);
+        assert_eq!(shared.real_secs(), Some(469.2), "坏数不该抹掉已有的总长");
     }
 
     #[test]

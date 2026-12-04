@@ -17,6 +17,7 @@ use crate::state::Tab;
 use super::RAD_CARD;
 use super::Shell;
 use super::cover::cover_mark;
+use super::rad;
 use super::tone::muted_text;
 
 /// 卡片整宽与封面边长。与歌单页那一摊同尺寸,两页来回切不会觉得换了一套尺子。
@@ -98,7 +99,7 @@ impl Shell {
             .flex_col()
             .gap_2()
             .p_2()
-            .rounded(px(RAD_CARD))
+            .rounded(rad(RAD_CARD))
             .cursor(CursorStyle::PointingHand)
             .text_color(theme::text_heading())
             .on_click(cx.listener(move |this, _, _, cx| {

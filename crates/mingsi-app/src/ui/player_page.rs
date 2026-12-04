@@ -9,9 +9,9 @@
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, Context, CursorStyle, FontWeight, HighlightStyle, Hsla, ImgResourceLoader,
-    InteractiveElement, IntoElement, ParentElement, Resource, ScrollDelta, ScrollEvent, Styled,
-    StyledText, Window, WindowControlArea, div, prelude::*, px,
+    AnyElement, Context, CursorStyle, FontWeight, Hsla, ImgResourceLoader, InteractiveElement,
+    IntoElement, ParentElement, Resource, ScrollDelta, ScrollEvent, Styled, Window,
+    WindowControlArea, div, prelude::*, px,
 };
 use gpui_widgets::{Empty, theme};
 use mingsi_proto::types::LyricLine;
@@ -22,13 +22,13 @@ use super::buttons::Control;
 use super::cover::cover_mark;
 use super::icons::Glyph;
 use super::lyrics::{
-    Rhythm, focus_line, follow_scroll, karaoke, line_fraction, near_font, row_alpha, row_tops,
-    scroll_ceiling, second_line, visible_rows,
+    Rhythm, focus_line, focus_runs, focus_span, follow_scroll, karaoke, line_fraction, row_alpha,
+    row_tops, scroll_ceiling, second_line, visible_rows,
 };
 use super::tint::{average_rgb, fallback_page_colors, page_colors};
 use super::{
     PLAYER_BAR, PLAYER_COVER, PLAYER_HEAD, PLAYER_PANE_W, PLAYER_SHELF, RAD_CARD, RAD_CTRL, Shell,
-    trace_frame,
+    fs, rad, trace_frame,
 };
 
 /// 正文与右栏自己那份内边距:播放页那一行的 `pb_6` 加右栏的 `py_2` 上下各一。
@@ -214,7 +214,7 @@ impl Shell {
                     ))
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(fs(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text_heading())
                             .child("播放器模式"),
@@ -251,7 +251,7 @@ impl Shell {
     fn player_meta_block(&self) -> AnyElement {
         let Some(meta) = self.player_meta() else {
             return div()
-                .text_size(px(15.))
+                .text_size(fs(15.))
                 .text_color(theme::text_tertiary())
                 .child("没有在播的曲目")
                 .into_any_element();
@@ -263,7 +263,7 @@ impl Shell {
             .min_w_0()
             .child(
                 div()
-                    .text_size(px(30.))
+                    .text_size(fs(30.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme::text_heading())
                     .whitespace_nowrap()
@@ -272,7 +272,7 @@ impl Shell {
             )
             .child(
                 div()
-                    .text_size(px(16.))
+                    .text_size(fs(16.))
                     .text_color(theme::text_secondary())
                     .whitespace_nowrap()
                     .text_ellipsis()
@@ -281,7 +281,7 @@ impl Shell {
             .when(!meta.album.is_empty(), |d| {
                 d.child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(fs(13.))
                         .text_color(theme::text_tertiary())
                         .whitespace_nowrap()
                         .text_ellipsis()
@@ -291,7 +291,7 @@ impl Shell {
             .when(!meta.source.is_empty(), |d| {
                 d.child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(fs(12.))
                         .text_color(theme::text_quaternary())
                         .child(meta.source),
                 )
@@ -370,7 +370,6 @@ impl Shell {
             }
             let is_active = active == Some(ix);
             let top = focus + tops[ix] - scroll;
-            let center = top + height / 2.0;
             let alpha = row_alpha(tops[ix], height, scroll, view_h, focus, is_active, browsing);
             // 淡到看不见的行直接不画:留着一堆全透明的文本只是白搭一次文本排版。
             if alpha <= 0.01 {
@@ -393,13 +392,13 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .px_3()
-                .rounded(px(RAD_CTRL))
+                .rounded(rad(RAD_CTRL))
                 .cursor(CursorStyle::PointingHand)
                 .hover(|style| style.bg(theme::fill_quaternary()))
                 .text_color(ink)
                 .on_click(cx.listener(move |this, _, _, cx| this.send(Command::Seek { secs }, cx)));
-            // 当前行:字号靠焦点距离长,并且按逐字轴分成「已唱 / 未唱」两段染两种颜色。
-            // 副行不参与逐字 —— 译文与拼音没有逐字时间轴,拿原文的切点去切它是瞎猜。
+            // 当前行:按逐字轴分成「已唱 / 未唱」两段染两种颜色,在唱那一字再大一号。
+            // 副行不参与逐字:译文与拼音没有逐字时间轴,拿原文的切点去切它是瞎猜。
             let main = if is_active {
                 let (text, sung) = karaoke(line, word);
                 let cut = sung.min(text.len());
@@ -407,20 +406,22 @@ impl Shell {
                     a: alpha,
                     ..theme::text_heading()
                 };
-                let mut styled = StyledText::new(text.clone());
-                // cut 为 0 就一整段默认色(暗),为全长就一整段亮色:都不必多塞一段空 run。
-                if cut > 0 {
-                    styled = styled.with_highlights([(
-                        0..cut,
-                        HighlightStyle {
-                            color: Some(lit),
-                            ..Default::default()
-                        },
-                    )]);
-                }
-                row.font_weight(FontWeight::BOLD)
-                    .text_size(px(near_font(center, focus, rhythm.base)))
-                    .child(styled)
+                // 放大只能按段做:gpui 的 `HighlightStyle` 没有 `font_size`,一个 `StyledText`
+                // 内部改不了单个字的大小。
+                let runs = focus_runs(&text, cut, focus_span(line, word), rhythm.base);
+                row.font_weight(FontWeight::BOLD).child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_center()
+                        .children(runs.into_iter().map(|run| {
+                            div()
+                                .text_size(px(run.size))
+                                .text_color(if run.lit { lit } else { ink })
+                                .child(text[run.range].to_string())
+                        })),
+                )
             } else {
                 row.text_size(px(rhythm.base)).child(line.text.clone())
             };

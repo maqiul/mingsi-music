@@ -24,12 +24,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::Receiver;
 use gpui::{
-    App, Bounds, Entity, FocusHandle, ScrollHandle, Task, WindowBounds, WindowHandle,
+    App, Bounds, Entity, FocusHandle, Pixels, ScrollHandle, Task, WindowBounds, WindowHandle,
     WindowOptions, point, px, size,
 };
-use gpui_widgets::{SearchInput, TextInput, ToastHost};
+use gpui_widgets::{SearchInput, TextInput, ToastHost, theme};
 
-use crate::appearance::{APP_NAME, LyricSpot, Prefs, WindowFrame};
+use crate::appearance::{
+    APP_NAME, DEFAULT_FONT_SIZE, DEFAULT_RADIUS, LyricSpot, Prefs, WindowFrame,
+};
 use crate::engine::EngineHandle;
 use crate::events::{Event, ListKind};
 use crate::host::AppHost;
@@ -144,20 +146,61 @@ const PLAYER_HEAD: f32 = 52.;
 /// 取色最多看多少个像素点。封面常见 300x300,抽到两千点已经够稳,又不必每帧啃满九万。
 const TINT_SAMPLES: usize = 2048;
 
-// -- 圆角三档:卡片、控件、封面。以前各处随手写 8,现在同一类东西必须是同一个数。 --
+// -- 圆角三档:卡片、控件、封面。以前各处随手写 8,现在同一类东西必须是同一个数。
+// 这三个数是基准值(默认档位下就是最终像素),画到界面上之前一律过 `rad()`。 --
 const RAD_CARD: f32 = 14.;
 const RAD_CTRL: f32 = 10.;
 const RAD_COVER: f32 = 8.;
+
+/// 字号那一档相对默认档的倍数。只管算术,好让它能离线测:数坏掉(非有限或 0)就当没改过,
+/// 宁可不放大,也不能把正文算成一个认不出来的数。
+fn font_factor(size: f32) -> f32 {
+    if size.is_finite() && size > 0. {
+        size / DEFAULT_FONT_SIZE
+    } else {
+        1.
+    }
+}
+
+/// 圆角那一档相对默认档的倍数。0 是合法值(直角档),所以只挡非有限数;
+/// 分母是默认档那个 10,永远不会是 0。
+fn radius_factor(radius: f32) -> f32 {
+    if radius.is_finite() {
+        radius / DEFAULT_RADIUS
+    } else {
+        1.
+    }
+}
+
+/// 当前字号档的系数。偏好存的是绝对像素,而换算只需要一个系数,
+/// 所以从令牌回读而不是从 `Prefs` 传:一屏之上有十几个调用点,逐个传参早晚会漏。
+pub(super) fn font_scale() -> f32 {
+    font_factor(theme::with(|t| t.font_size))
+}
+
+/// 硬编码的像素字号 → 当前档位的字号。界面上那些 `text_size(px(14.))` 是照着默认档排的,
+/// 换档时整批跟着缩放。默认档下系数是 1,画面上一个像素都不动。
+/// 歌词那几处不吃它:它们另有自己的倍数,再乘一次就是双重放大。
+pub(super) fn fs(size: f32) -> Pixels {
+    px(size * font_scale())
+}
+
+/// 基准圆角 → 当前档位的圆角。写成 `rad(RAD_CARD)` 仍然说得清是哪一档,
+/// 而直角档能把每个数都压成 0 —— 真直角,不是「看着像直角」。
+pub(super) fn rad(base: f32) -> Pixels {
+    px(base * radius_factor(theme::with(|t| t.border_radius)))
+}
+
 /// 纯数字走等宽。时间、序号、百分比全用它,一屏的数字才能竖向对齐;
 /// 带中文的短句不走 —— 等宽字体里的中文会回退,字距反而更乱。
 /// 系统里真没有这款字体时 DirectWrite 会退回默认字体,不会把字换成空白。
 const MONO: &str = "Consolas";
-/// 顶栏右侧那一排的总宽:账号胶囊(吃掉余量)+ 三颗 30 的图标键 + 三段 8 的间距 + 8 的右内边距。
+/// 顶栏右侧那一排的总宽:账号胶囊(吃掉余量)+ 四颗 30 的图标键 + 四段 8 的间距 + 8 的右内边距。
 /// 之所以要算成一个常量而不是交给内容自己撑开:`TitleBar` 的 `extra_trailing` 外壳只有
 /// `flex_shrink_0` 没有宽度,量不到内容的 max-content;胶囊又必须留一个定死的槽位,
 /// 否则「刷新」键在有/无之间切换时,整排会跟着左右抖。
-/// 搜索框搬去搜索页之后,顶栏的宽度下限只剩这一排加窗口三键:侧栏 240 + 218 + 138 ≈ 596。
-const TITLE_TOOLS: f32 = 96. + 3. * 30. + 3. * 8. + 8.;
+/// 搜索框搬去搜索页之后,顶栏的宽度下限只剩这一排加窗口三键:侧栏 240 + 256 + 138 ≈ 634。
+const TITLE_TOOLS: f32 = 96. + 4. * 30. + 4. * 8. + 8.;
 /// 登录弹窗开着时,每隔多少个 pump 跳读一次剪贴板。一跳 120ms,4 跳就是约 480ms ——
 /// 比人手快,又不至于把剪贴板链敲得太密。
 const CLIP_TICKS: u32 = 4;
@@ -307,6 +350,12 @@ pub struct Shell {
     /// 「关闭时要不要问一句」那个弹窗是否开着。只在托盘真的建起来时才会开,
     /// 没托盘时问「收进哪儿」是句空话,见 `Shell::ask_close`。
     closing: bool,
+    /// 「设置」弹窗是否开着。主题、播放、关闭三栏都挤在那一个方框里,
+    /// 见 `settings`。入口只有标题栏那颗齿轮键。
+    settings_open: bool,
+    /// 弹窗里那格「记住我的选择」勾了没有。它只是一个本轮待提交的勾选:
+    /// 每次开弹窗都从不勾开始 —— 把上一次的勾选留到下一次,等于替人记着他没打算记的事。
+    remember_close: bool,
     /// 歌单名输入框。新建与改名共用一个实体 —— 两者本来就不会同时开着。
     name_input: Entity<TextInput>,
     /// 右侧「播放列表」抽屉是否展开。`Drawer` 是值组件,开关状态只能由宿主记。
@@ -380,6 +429,7 @@ mod player_bar;
 mod player_page;
 mod playlist;
 mod queue;
+mod settings;
 mod shell;
 mod signals;
 mod table;

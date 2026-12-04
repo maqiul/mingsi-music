@@ -19,7 +19,7 @@ use super::Shell;
 use super::cover::cover_mark;
 use super::icons::{Glyph, glyph};
 use super::tone::muted_text;
-use super::{MONO, RAD_CTRL};
+use super::{MONO, RAD_CTRL, fs, rad};
 
 impl Shell {
     /// 右侧「播放列表」抽屉:头部一行计数与清空,底下就是队列。
@@ -53,7 +53,7 @@ impl Shell {
             .pb_1()
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(fs(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text_heading())
                     .child(format!("队列 · {} 首", queue.items.len())),
@@ -63,8 +63,8 @@ impl Shell {
                     .id("queue-clear")
                     .px_2()
                     .py_1()
-                    .rounded(px(RAD_CTRL))
-                    .text_size(px(12.))
+                    .rounded(rad(RAD_CTRL))
+                    .text_size(fs(12.))
                     .text_color(if has_queue {
                         theme::text_tertiary()
                     } else {
@@ -120,7 +120,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(RAD_CTRL))
+                    .rounded(rad(RAD_CTRL))
                     .cursor(CursorStyle::PointingHand)
                     .hover(|style| style.bg(theme::danger_bg()))
                     // 删键嵌在整行都可点的行里:按下就地拦住,行上的 click 才不会一起发。
@@ -140,7 +140,7 @@ impl Shell {
                         .gap_2p5()
                         .px_2()
                         .py_1p5()
-                        .rounded(px(RAD_CTRL))
+                        .rounded(rad(RAD_CTRL))
                         .cursor(CursorStyle::PointingHand)
                         .when(here, |d| d.bg(theme::primary_bg()))
                         .hover(|style| style.bg(theme::fill_quaternary()))
@@ -164,7 +164,7 @@ impl Shell {
                                 .min_w_0()
                                 .child(
                                     div()
-                                        .text_size(px(13.))
+                                        .text_size(fs(13.))
                                         .text_color(theme::text())
                                         .when(here, |d| {
                                             d.font_weight(FontWeight::MEDIUM)
@@ -176,7 +176,7 @@ impl Shell {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(12.))
+                                        .text_size(fs(12.))
                                         .text_color(muted_text())
                                         .whitespace_nowrap()
                                         .text_ellipsis()
@@ -187,7 +187,7 @@ impl Shell {
                             div()
                                 .flex_none()
                                 .font_family(MONO)
-                                .text_size(px(12.))
+                                .text_size(fs(12.))
                                 .text_color(muted_text())
                                 .child(duration),
                         )

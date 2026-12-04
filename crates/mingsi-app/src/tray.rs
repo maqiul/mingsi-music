@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{App, BorrowAppContext, Entity, Global, Subscription, Task, WindowHandle};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::appearance;
@@ -47,21 +47,27 @@ pub enum TrayAction {
     Play,
     Next,
     Prev,
+    /// 把关闭键那一问还回来。只在用户勾过「记住我的选择」之后才有意义。
+    AskAgain,
     /// 真的退出:摘图标 → 收引擎 → 让 gpui 收摊。
     Quit,
 }
 
 /// 菜单上那几项 `(id, 标题, 动作)`。建菜单与翻译事件都从这一张表走,于是「id 打错字」
 /// 这类事故会在离线单测里露出来,而不是等用户点开托盘才发现某一项按下去没反应。
-const ITEMS: [(&str, &str, TrayAction); 5] = [
+const ITEMS: [(&str, &str, TrayAction); 6] = [
     ("show", "显示主界面", TrayAction::Show),
     ("play", "播放 / 暂停", TrayAction::Play),
     ("next", "下一首", TrayAction::Next),
     ("prev", "上一首", TrayAction::Prev),
+    // 这一项是唯一能把「记住的选择」改回来的地方,所以它得带个勾:不勾上就没人
+    // 知道当前到底是「问」还是「不问」。收进托盘之后只有这里还能点得到。
+    ("ask", "关闭时先问我", TrayAction::AskAgain),
     ("quit", "退出", TrayAction::Quit),
 ];
-/// 在哪几项**之后**插一条分隔线:「叫回窗口」与「放歌」是两件事,「退出」又另算一档。
-const SEPARATORS: [usize; 2] = [0, 3];
+/// 在哪几项**之后**插一条分隔线:「叫回窗口」与「放歌」是两件事,那条偏好又另算一档,
+/// 「退出」最末。
+const SEPARATORS: [usize; 3] = [0, 3, 4];
 
 /// 菜单项 id → 动作。认不出来给 `None`:那两条通道是进程级全局的,别处冒出来的事件
 /// 不该被我们当成一次托盘点击。
@@ -90,6 +96,9 @@ pub struct TrayState {
     main: Option<WindowHandle<Shell>>,
     /// 那颗图标。`None` = 没建起来(桌面环境不提供通知区),或者已经为了退出摘掉了。
     icon: Option<TrayIcon>,
+    /// 「关闭时先问我」那一项。留着它是为了能把勾画准:弹窗里勾了「记住」之后
+    /// 菜单上那一行不能还停在旧事实上。`Clone` 出来的是同一个原生项的另一个把手。
+    ask_item: Option<CheckMenuItem>,
     /// 重开窗口时那个方框从哪儿读。Shell 一直在把位置量回这个文件,见 `Shell::note_frame`。
     data_dir: PathBuf,
     /// 驱动任务与关窗观察都得有人持有:句柄被丢时 gpui 会取消任务、摘掉观察。
@@ -116,11 +125,13 @@ pub fn attach(
     main: WindowHandle<Shell>,
     data_dir: PathBuf,
 ) -> bool {
-    let icon = match build() {
-        Ok(icon) => Some(icon),
+    // 菜单上那个勾得从真实偏好起步,否则第一眼的就是假的。
+    let ask = appearance::load_prefs(&data_dir).close_action == appearance::CloseAction::Ask;
+    let (icon, ask_item) = match build(ask) {
+        Ok((tray, item)) => (Some(tray), item),
         Err(e) => {
             eprintln!("托盘建不起来: {e}");
-            None
+            (None, None)
         }
     };
     let ready = icon.is_some();
@@ -131,6 +142,7 @@ pub fn attach(
         shell,
         main: Some(main),
         icon,
+        ask_item,
         data_dir,
         _driver: driver,
         _watch: Some(watch),
@@ -139,23 +151,36 @@ pub fn attach(
 }
 
 /// 建图标并挂上菜单。菜单与每一项都要留在返回值里活着(图标持有菜单),
-/// 所以这里只把 [`TrayIcon`] 交出去,失败就说清是哪一步。
-fn build() -> Result<TrayIcon, String> {
+/// 所以这里只把图标与「关闭时先问我」那个把手交出去,失败就说清是哪一步。
+/// 勾的初始状态由调用方从偏好里读出来:菜单上那一行不能第一眼看就是假的。
+/// 那个把手只是多留的一份引用 —— 项本体已经交给原生菜单,留着它只为改得动勾。
+fn build(ask: bool) -> Result<(TrayIcon, Option<CheckMenuItem>), String> {
     let icon = Icon::from_rgba(TRAY_RGBA.to_vec(), TRAY_PX, TRAY_PX)
         .map_err(|e| format!("内置图标不对({e})"))?;
     let menu = Menu::new();
     // 这个向量只是为了让逐项 `append` 的返回值落得住:项本体在 append 时已经交给原生菜单持有。
     let mut items = Vec::with_capacity(ITEMS.len());
-    for (index, (id, title, _)) in ITEMS.into_iter().enumerate() {
-        let item = MenuItem::with_id(id, title, true, None);
-        menu.append(&item).map_err(|e| e.to_string())?;
-        items.push(item);
+    let mut ask_item = None;
+    for (index, (id, title, action)) in ITEMS.into_iter().enumerate() {
+        // 只有这一项需要带勾,其余仍是普通项:把两种把手统一到一张表里会把简单的事写复杂。
+        match action {
+            TrayAction::AskAgain => {
+                let item = CheckMenuItem::with_id(id, title, true, ask, None);
+                menu.append(&item).map_err(|e| e.to_string())?;
+                ask_item = Some(item);
+            }
+            _ => {
+                let item = MenuItem::with_id(id, title, true, None);
+                menu.append(&item).map_err(|e| e.to_string())?;
+                items.push(item);
+            }
+        }
         if SEPARATORS.contains(&index) {
             menu.append(&PredefinedMenuItem::separator())
                 .map_err(|e| e.to_string())?;
         }
     }
-    TrayIconBuilder::new()
+    let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_icon(icon)
         .with_tooltip(appearance::APP_NAME)
@@ -163,7 +188,9 @@ fn build() -> Result<TrayIcon, String> {
         // 左键叫回窗口,右键出菜单:菜单占住左键的话,单击就再也做不了别的事了。
         .with_menu_on_left_click(false)
         .build()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // `items` 在此刻被丢弃:每一项已经由 `menu` 持有,而 `menu` 已经交给图标。
+    Ok((tray, ask_item))
 }
 
 /// 每一跳抽干两条进程级通道,把认得出的动作落到应用上。
@@ -211,12 +238,31 @@ fn apply(cx: &mut App, action: TrayAction) {
     let cmd = match action {
         TrayAction::Show => return show(cx),
         TrayAction::Quit => return quit(cx),
+        TrayAction::AskAgain => return ask_again(cx),
         TrayAction::Play => Command::TogglePlay,
         TrayAction::Next => Command::Next,
         TrayAction::Prev => Command::Prev,
     };
     let Some(shell) = shell(cx) else { return };
     shell.update(cx, |this, cx| this.tray_command(cmd, cx));
+}
+
+/// 菜单上那项「关闭时先问我」被点了。本身只是一句偏好,得让根视图去改去写 ——
+/// `Prefs` 的正主只有一个,托盘自己写一份,下一轮窗体量回位置时就会被整份盖掉。
+fn ask_again(cx: &mut App) {
+    let Some(shell) = shell(cx) else { return };
+    shell.update(cx, |this, cx| this.ask_close_again(cx));
+}
+
+/// 把菜单上那个勾画成当前答案。关闭弹窗落下新选择时叫一次,托盘那一行就不会
+/// 停在旧事实上。没建起图标就没有菜单,此时是空操作。
+pub fn set_ask(cx: &mut App, ask: bool) {
+    let item = cx
+        .try_global::<TrayState>()
+        .and_then(|state| state.ask_item.clone());
+    if let Some(item) = item {
+        item.set_checked(ask);
+    }
 }
 
 /// 把主窗口叫到眼前。还活着就唤醒它(可能只是被最小化了);已经被收进托盘了,
@@ -326,7 +372,7 @@ mod tests {
         assert_eq!(TRAY_RGBA.len() as u32, expect);
     }
 
-    /// 表里每一项都得能被自己的 id 认回来,而且五项动作一把不差。
+    /// 表里每一项都得能被自己的 id 认回来,而且六项动作一把不差。
     /// 少了哪一项,托盘上就会有一颗按下去毫无反应的键。
     #[test]
     fn every_menu_item_leads_somewhere() {
@@ -341,6 +387,7 @@ mod tests {
             TrayAction::Play,
             TrayAction::Next,
             TrayAction::Prev,
+            TrayAction::AskAgain,
             TrayAction::Quit,
         ] {
             assert_eq!(

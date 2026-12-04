@@ -170,7 +170,7 @@ impl HuaweiSource {
 
     /// 只凭本机那份会话判登录态,一次网都不出。
     ///
-    /// 两条判据都算数:平台当面回绝过,以及它给的到期时刻已经走过去。
+    /// 两条判据都算数:平台当面回绝过,以及手上任一张票的到期时刻已经走过去(看最短的那一张)。
     /// 后一条不必联网就能说清,省得开机那一屏拿「已登录」把用户骗到第一次播放才报错。
     fn local_state(&self) -> AuthState {
         let store = self.store();
@@ -195,9 +195,11 @@ impl HuaweiSource {
             (state, Some(session)) => AuthStatus {
                 state,
                 account_key: Some(session.account_key()),
-                // 能把平台那串读成时刻就归一成 RFC3339,宿主才能算出还剩几天;读不出来就原样给。
+                // 报的是两张票里短的那一张:音乐票那串写着七天,账号票一小时过完业务就全废。
+                // 拿七天交给宿主,等于明知还剩六天却让用户一按播放就撞 990000。
+                // 能把时刻读出来就归一成 RFC3339,宿主才能算出还剩多久;读不出来就原样给。
                 expires_at: session
-                    .music_expires_at()
+                    .earliest_expiry()
                     .map(|at| at.to_rfc3339())
                     .or_else(|| {
                         (!session.expire_time.is_empty()).then(|| session.expire_time.clone())
@@ -239,21 +241,32 @@ impl HuaweiSource {
 
         let started = Instant::now();
         let access = self.api.exchange_access_token(&form);
-        self.trace_result("login.access_token", started, &access, |_| {
-            "received".into()
+        // 详情里带的是响应字段形状与换回来的期限,不含任何凭据值:平台到底下发了什么,
+        // 只能靠这样一行留证——它直接决定了往后能不能静默续命。
+        self.trace_result("login.access_token", started, &access, |tokens| {
+            format!(
+                "shape=[{}] access_expire_at={}",
+                tokens.shape, tokens.access_expire_at
+            )
         });
         let access = access?;
 
         let started = Instant::now();
-        let session = self.api.login_ex(&access.access_token);
-        self.trace_result("login.music_session", started, &session, |_| {
-            "received".into()
-        });
-        let session = session?;
-        // 账号令牌一并抄下:音乐 token 只有七天命,到期时全靠这两个字段自救。
+        let session = self.api.login_ex_raw(&access.access_token);
+        self.trace_result(
+            "login.music_session",
+            started,
+            &session,
+            |(created, shape)| {
+                format!("shape=[{}] music_expireTime={}", shape, created.expire_time)
+            },
+        );
+        let (session, _music_shape) = session?;
+        // 账号两张票连同各自的寿命一并抄下:续期看的是 `access_expire_at`,不是音乐票那串七天后的 `expireTime`。
         let session = Session {
             access_token: access.access_token,
             refresh_token: access.refresh_token,
+            access_expire_at: access.access_expire_at,
             refresh_expire_at: access.refresh_expire_at,
             ..session
         };
@@ -1149,6 +1162,35 @@ mod tests {
             9,
         );
         assert_eq!(src.auth_status().unwrap().state, AuthState::SignedIn);
+    }
+
+    #[test]
+    fn a_dead_account_ticket_says_expired_even_when_the_music_one_reads_seven_days() {
+        use chrono::DateTime;
+        // 实测过的那一档:音乐票写着七天,账号票一小时就死,之后业务端点一律 990000。
+        // 本机判断与交给宿主的到期时刻都得跟短的那一张,否则界面拿着「还剩六天」骗人。
+        let dead_at = Utc::now().timestamp() - 60;
+        let src = source_with(vec![]);
+        src.store().set(
+            Some(Session {
+                token: "music".into(),
+                sns_user_id: "u1".into(),
+                expire_time: stamp_from_now(7 * 24 * 3600),
+                access_token: "at".into(),
+                access_expire_at: dead_at,
+                ..Default::default()
+            }),
+            9,
+        );
+        let status = src.auth_status().unwrap();
+        assert_eq!(status.state, AuthState::Expired, "账号票过了点就该改口");
+        let shown = DateTime::parse_from_rfc3339(status.expires_at.as_deref().unwrap())
+            .expect("到期时刻该已归一成 RFC3339");
+        assert_eq!(
+            shown.timestamp(),
+            dead_at,
+            "报给宿主的必须是那张已死的账号票,不是七天后的音乐票"
+        );
     }
 
     #[test]

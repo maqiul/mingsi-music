@@ -17,7 +17,7 @@ use super::Shell;
 use super::cover::cover_mark;
 use super::icons::{Glyph, glyph, glyph_solid};
 use super::tone::{muted_text, spaced};
-use super::{MONO, RAD_CARD};
+use super::{MONO, RAD_CARD, fs, rad};
 
 /// 弹窗正在建哪一张。`id` 为空表示新建;`row` 只在从行尾选单里点「新建歌单」时才有值,
 /// 意思是「建完顺手把这一行收进去」。
@@ -66,7 +66,7 @@ impl Shell {
                 .flex_col()
                 .gap_2()
                 .p_2()
-                .rounded(px(RAD_CARD))
+                .rounded(rad(RAD_CARD))
                 .cursor(CursorStyle::PointingHand)
                 .text_color(theme::text_heading())
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -119,7 +119,7 @@ impl Shell {
             .flex_col()
             .gap_2()
             .p_2()
-            .rounded(px(RAD_CARD))
+            .rounded(rad(RAD_CARD))
             .cursor(CursorStyle::PointingHand)
             .border_1()
             .border_color(theme::border_secondary())
@@ -140,7 +140,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(RAD_CARD))
+                    .rounded(rad(RAD_CARD))
                     .bg(theme::fill_quaternary())
                     .text_color(theme::text_secondary())
                     .child(glyph(Glyph::Plus, 26., theme::text_secondary())),
@@ -376,7 +376,7 @@ impl Shell {
                     .child(
                         div()
                             .font_family(MONO)
-                            .text_size(px(11.))
+                            .text_size(fs(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(muted_text())
                             .child(spaced(if card.owned {
@@ -387,7 +387,7 @@ impl Shell {
                     )
                     .child(
                         div()
-                            .text_size(px(24.))
+                            .text_size(fs(24.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme::text_heading())
                             .whitespace_nowrap()

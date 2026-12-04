@@ -63,6 +63,11 @@ pub trait AudioSink: Send {
     fn is_finished(&self) -> bool {
         false
     }
+    /// 解码器从容器头算出的真实总长(秒)。留着它是因为平台的元数据会说谎:
+    /// 实测有一首现场版报 320s,实物放到 469s。拿不到就回 `None`,由调用方退回元数据。
+    fn real_duration_secs(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// 无设备实现:记录状态与位置,不做任何真实解码。用于测试与无头运行。

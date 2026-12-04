@@ -17,7 +17,7 @@ use super::buttons::{Tool, win_glyph};
 use super::icons::{Glyph, glyph, tab_glyph};
 use super::signals::refresh_of;
 use super::tone::muted_text;
-use super::{MONO, RAD_CTRL, SIDER, Shell, TITLE_BAR, TITLE_TOOLS};
+use super::{MONO, RAD_CTRL, SIDER, Shell, TITLE_BAR, TITLE_TOOLS, fs, rad};
 
 impl Shell {
     /// 自绘标题栏。它同时就是顶栏:账号与工具键靠右、窗口三键在最末,
@@ -50,14 +50,15 @@ impl Shell {
         // 万一以后还要往这一行里塞可点击的东西,记得走 `.extra()` 而不是
         // `.icon_element()` —— 后者也落在 Drag 区内但库里没给它挖 no-drag 洞,
         // 点击会被 Windows 的 HTCAPTION 吞掉,变成「按了只拖动窗口」。
-        // 关闭键不直接拆窗口:先问一句「收进托盘还是退出」,见 [`Shell::ask_close`]。
+        // 关闭键不直接拆窗口:先照存下的答案办,该问时才问一句,见 [`Shell::ask_close`]。
         // 句柄得先取出来交给闭包握着:回调真正发生时,手里只有 `App`,没有 `Context`。
+        // 窗口一并交出去:「收进托盘」那一条要真的拆掉它,而拆窗口只能从窗口本身发起。
         let asker = cx.entity();
         TitleBar::new("")
             .id("shell-title-bar")
             .height(px(TITLE_BAR))
-            .on_close(move |_, cx| {
-                asker.update(cx, |this, cx| this.ask_close(cx));
+            .on_close(move |window, cx| {
+                asker.update(cx, |this, cx| this.ask_close(window, cx));
             })
             .window_icons(|kind, group| match kind {
                 WindowIconKind::Minimize => win_glyph(Glyph::WinMin, group, false),
@@ -93,6 +94,21 @@ impl Shell {
                         ),
                         cx,
                         |this, cx| this.toggle_theme(cx),
+                    ))
+                    // 齿轮键开的是设置弹窗,主题、播放、关闭三栏全在那一个方框里。
+                    // 明暗切换仍留着单独一颗:它是用得最多的一项,不该藏进二级面板。
+                    .child(self.tool(
+                        "settings",
+                        {
+                            let tool = Tool::plain(Glyph::Settings, "设置", true);
+                            if self.settings_open {
+                                tool.tinted(theme::primary())
+                            } else {
+                                tool
+                            }
+                        },
+                        cx,
+                        |this, cx| this.toggle_settings(cx),
                     )),
             )
             .into_any_element()
@@ -146,7 +162,7 @@ impl Shell {
                     .flex_row()
                     .items_center()
                     .justify_center()
-                    .rounded(px(8.))
+                    .rounded(rad(8.))
                     .bg(theme::primary())
                     // 声波三竖条:不等高的圆头白条,读出来是「正在出声」而不是「一个播放键」。
                     // 尺寸与 `build.rs` 里画 exe 图标的那组比例一一对应(条宽 0.105、
@@ -187,7 +203,7 @@ impl Shell {
             .px_2()
             .pt_3()
             .pb_1()
-            .text_size(px(11.))
+            .text_size(fs(11.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(muted_text())
             .child(text)
@@ -205,9 +221,9 @@ impl Shell {
             .gap_2p5()
             .px_3()
             .h(px(40.))
-            .rounded(px(RAD_CTRL))
+            .rounded(rad(RAD_CTRL))
             .cursor(CursorStyle::PointingHand)
-            .text_size(px(13.5))
+            .text_size(fs(13.5))
             .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)));
         // 选中态不整条刷主色:主色只留给左边那根竖条和图标底块,条目底色走中性浅底。
         // 实心红把导航从「我在哪页」变成「这里有个活动」,视线全被一颗键吸走。
@@ -246,7 +262,7 @@ impl Shell {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(8.))
+                .rounded(rad(8.))
                 .bg(if active {
                     theme::primary_bg()
                 } else {
