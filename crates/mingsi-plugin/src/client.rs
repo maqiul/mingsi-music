@@ -418,10 +418,13 @@ impl PluginClient {
             .and_then(from_value)
     }
 
-    /// 令牌随本次调用下传；返回后立刻撤销，插件不能留用。
-    /// 登录由插件内部反向调用 `host.webview.open`，所以这里先授权该 attemptId，
+    /// 令牌随本次调用下传;返回后立刻撤销,插件不能留用。
+    /// 登录由插件内部反向调用 `host.webview.open`,所以这里先授权该 attemptId,
     /// 并把整体预算放宽——用户扫码可能超过 60 秒。
-    pub fn auth_login(&self, kind: &str) -> Result<AuthResult, SourceError> {
+    ///
+    /// `silent` 只是一句提示:「这一轮引擎自己发起,用户不在场」。宿主拿它去决定
+    /// 托管浏览器要不要先试无头一轮;不受理登录托管的音源收到也无害。
+    pub fn auth_login(&self, kind: &str, silent: bool) -> Result<AuthResult, SourceError> {
         let attempt_id = format!("login-{}", uuid::Uuid::new_v4());
         let token = self.tokens.issue(&self.id);
         self.webview_auth.grant(&attempt_id);
@@ -429,6 +432,7 @@ impl PluginClient {
             kind: kind.to_string(),
             attempt_id: attempt_id.clone(),
             write_token: token.clone(),
+            silent,
         };
         let result = self
             .call(
@@ -437,6 +441,7 @@ impl PluginClient {
                     "kind": params.kind,
                     "attemptId": params.attempt_id,
                     "writeToken": params.write_token,
+                    "silent": params.silent,
                 }),
                 Duration::from_secs(600),
             )

@@ -247,18 +247,23 @@ impl Call {
         Ok(())
     }
 
+    /// 请宿主开一轮登录。`silent` 从 [`crate::source::LoginParams`] 原样转达:
+    /// 置真就是宿主自己发起的一轮,应当尽量不弹窗口,谈不成再弹——
+    /// 插件看不见浏览器是怎么起的,只能把这个意图带过去。
     pub fn open_login_window(
         &self,
         attempt_id: &str,
         url: &str,
         allowed_domains: Vec<String>,
         callback: crate::source::CallbackRule,
+        silent: bool,
     ) -> Result<crate::source::WebviewResult, SourceError> {
         let params = json!({
             "attemptId": attempt_id,
             "url": url,
             "allowedDomains": allowed_domains,
             "callback": callback,
+            "silent": silent,
         });
         // 登录等人，60 秒明显不够；关窗即取消。
         let v = self

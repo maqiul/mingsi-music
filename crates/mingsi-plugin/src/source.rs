@@ -76,8 +76,12 @@ pub(crate) fn map_transport(e: TransportError) -> SourceError {
 pub struct LoginParams {
     pub kind: String,
     pub attempt_id: String,
-    /// 宿主在本次调用前签发，仅本次可用，插件不得保留或复用。
+    /// 宿主在本次调用前签发,仅本次可用,插件不得保留或复用。
     pub write_token: String,
+    /// 宿主在说「这一次不必用户在场」:引擎自动续期时置真,托管浏览器会先试无头一轮。
+    /// 插件能做的只有把它原样带到 `host.webview.open` 里去。
+    #[serde(default)]
+    pub silent: bool,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
@@ -327,6 +331,9 @@ pub struct WebviewOpenParams {
     pub callback: CallbackRule,
     #[serde(default)]
     pub require_session_export: bool,
+    /// 由插件从 [`LoginParams::silent`] 原样转达:能静默就别让窗口闪一下。
+    #[serde(default)]
+    pub silent: bool,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]

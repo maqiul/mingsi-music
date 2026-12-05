@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, Utc};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use mingsi_library::{HISTORY_CAP, Importer, Library, Recording, RecordingId};
 use mingsi_player::{AudioSink, PlayMode as PlayerMode, PlayableSource, Player, PlayerError};
@@ -60,6 +61,11 @@ pub const COMMAND_QUEUE: usize = 64;
 /// 两次自动重登之间的最短间隔。冷却从「上一次试过」算起而不是「上一次成了」算起:
 /// 重登成了却仍然放不出来,说明问题不在这张票,再弹只是把用户留在同一个循环里。
 pub const AUTO_LOGIN_COOLDOWN: Duration = Duration::from_secs(600);
+/// 到期前多久主动去谈一次重登。平台给账号 `access_token` 的寿命实测只有一小时,而刷新
+/// 那一支它硬要 `client_secret` —— 所以每小时都得重新走一次授权。托管浏览器用的是
+/// 持久 profile,正常情况几秒就自己跳回来,不必等到播放撞上 990000 才发现。
+/// 十五分钟这个数:够跑完一趟带人工兼顾的授权,也不至于在整张票还剩一半时就白弹窗口。
+pub const PREEMPTIVE_RELOGIN_SECONDS: i64 = 900;
 /// 进度落盘的节流步长(秒)。心跳每 500ms 一跳,照那个频率写就是每秒两次同样的行;
 /// 一半的播放会话超过五分钟,攒到 5 秒再写的代价是崩溃时最多丢 5 秒。
 pub const RESUME_SAVE_STEP: i64 = 5;
@@ -111,7 +117,9 @@ pub trait SourceExtras: Send + Sync {
 
     fn auth_status(&self) -> Result<AuthStatus, SourceError>;
     fn auth_verify(&self) -> Result<AuthStatus, SourceError>;
-    fn auth_login(&self, kind: &str) -> Result<AuthResult, SourceError>;
+    /// 谈一轮登录。`silent` 在说「用户不在场」:真时宿主该先试不建窗口的无头一轮,
+    /// 谈不成再弹窗口。手动登录递假——那一次用户本来就在等一个窗口。
+    fn auth_login(&self, kind: &str, silent: bool) -> Result<AuthResult, SourceError>;
     fn auth_logout(&self) -> Result<(), SourceError>;
 
     /// 请插件把内存里那份会话补写到宿主。
@@ -175,8 +183,8 @@ impl SourceExtras for PluginClient {
     fn auth_verify(&self) -> Result<AuthStatus, SourceError> {
         PluginClient::auth_verify(self)
     }
-    fn auth_login(&self, kind: &str) -> Result<AuthResult, SourceError> {
-        PluginClient::auth_login(self, kind)
+    fn auth_login(&self, kind: &str, silent: bool) -> Result<AuthResult, SourceError> {
+        PluginClient::auth_login(self, kind, silent)
     }
     fn auth_logout(&self) -> Result<(), SourceError> {
         PluginClient::auth_logout(self)
@@ -268,6 +276,7 @@ impl EngineHandle {
                     auto_skips: 0,
                     login_reply: None,
                     auto_login_at: None,
+                    auth_expires_at: None,
                     cmd: cmd_rx,
                     tx: ev_tx,
                 };
@@ -462,6 +471,16 @@ fn next_run_id() -> String {
     format!("fav-{ms:x}-{seq:x}")
 }
 
+/// 自动重登的两个由头。动作一样,措辞不一样:「已经被平台判死」与「眼看就要到期」
+/// 对用户是两件不同的事,后者不该说得像出了故障。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoLogin {
+    /// 播放刚撞上判死。
+    Expired,
+    /// 到期前的主动补一次。
+    Preemptive,
+}
+
 /// 引擎线程内部状态。除 `run` 之外全是一步一令的纯方法,便于逐条测试。
 struct Worker {
     player: Player,
@@ -502,6 +521,9 @@ struct Worker {
     login_reply: Option<LoginReply>,
     /// 上一次自动重登的时刻。冷却窗没过就不再重试。
     auto_login_at: Option<Instant>,
+    /// 插件报的登录到期时刻(unix 秒)。没登录、读不出期限、或那串不是 RFC3339 都是
+    /// `None`——宁可不提前动手,也不要拿猜出来的时刻去弹浏览器。
+    auth_expires_at: Option<i64>,
     cmd: Receiver<Command>,
     tx: Sender<Event>,
 }
@@ -517,10 +539,13 @@ pub fn broken_track_error(err: &PlayerError) -> bool {
     )
 }
 
-/// 自动登录那一趟的结果:插件报的成败,加上它那句话。
+/// 自动登录那一趟的结果:插件报的成败,加上它那句话,再加上新票的到期时刻。
+/// 到期时刻必须带回来:不记下来,下一跳心跳只会拿旧的那个数字再弹一次窗口。
 struct AutoLoginOutcome {
     succeeded: bool,
     message: String,
+    /// 插件原样回的那串到期时刻(通常为 RFC3339)。没登录或平台没说就是 `None`。
+    expires_at: Option<String>,
 }
 
 /// 自动登录的回执箱:线程往里放一句,心跳取走。箱里空着就是还没谈完。
@@ -545,9 +570,13 @@ fn reply_slot(reply: &LoginReply) -> std::sync::MutexGuard<'_, Option<AutoLoginO
 
 impl LoginReport {
     /// 把结果写进回执箱,`Drop` 就不再补失败。
-    fn finish(mut self, succeeded: bool, message: String) {
+    fn finish(mut self, succeeded: bool, message: String, expires_at: Option<String>) {
         self.handed = true;
-        *reply_slot(&self.reply) = Some(AutoLoginOutcome { succeeded, message });
+        *reply_slot(&self.reply) = Some(AutoLoginOutcome {
+            succeeded,
+            message,
+            expires_at,
+        });
     }
 }
 
@@ -559,6 +588,7 @@ impl Drop for LoginReport {
         *reply_slot(&self.reply) = Some(AutoLoginOutcome {
             succeeded: false,
             message: "登录线程提前断了".to_string(),
+            expires_at: None,
         });
     }
 }
@@ -592,8 +622,12 @@ impl Worker {
     }
 
     /// 起播即报身份与登录态。登录态失败按 Unknown 报,不阻塞界面。
-    fn announce(&self) {
-        let Some(src) = &self.source else {
+    ///
+    /// 它同时是「到期时刻」的第一次记账:上次退出留下的会话还有效时,开机这一读就知道还剩多久,
+    /// 不必等用户点了播放、票在半路烂掉才发现。
+    fn announce(&mut self) {
+        // 克隆一份而不是借:借着的 `src` 还压在 `self.source` 上,底下那些改 `self` 的调用就过不了借用检查。
+        let Some(src) = self.source.clone() else {
             self.emit(Event::ConnectFailed {
                 message: "没有可用的音源插件,搜索与播放都不可用".to_string(),
             });
@@ -606,9 +640,18 @@ impl Worker {
             capabilities: capability_names(&desc),
         });
         match src.auth_status() {
-            Ok(status) => self.emit(Event::Auth(status)),
+            Ok(status) => self.publish_auth(status),
             Err(e) => self.emit(Event::error(format!("登录态读取失败: {e}"))),
         }
+    }
+
+    /// 把登录态推给界面,顺带记下平台说的那个到期时刻。
+    ///
+    /// 凡是拿到 `AuthStatus` 要往外送的地方都得走这一道:漏记一次,提前重登就只能拿旧数字判断——
+    /// 要么该弹的时候哑着不出声,要么对着已经换过的新票白弹一次窗口。
+    fn publish_auth(&mut self, status: AuthStatus) {
+        self.auth_expires_at = expiry_secs(status.expires_at.as_deref());
+        self.emit(Event::Auth(status));
     }
 
     fn emit(&self, event: Event) {
@@ -1011,7 +1054,7 @@ impl Worker {
         self.notice(NoticeLevel::Error, err.to_string());
         if matches!(err, PlayerError::NeedsLogin { .. }) {
             self.refresh_status();
-            self.auto_login();
+            self.auto_login(AutoLogin::Expired);
         }
     }
 
@@ -1132,6 +1175,8 @@ impl Worker {
     fn tick(&mut self) {
         // 回执排在最前面:队列能不能接着放、登录卡能不能收起,全看这一句。
         self.collect_auto_login();
+        // 心跳顺带盯一眼到期时刻:等播放撞上判死再谈,用户已经先听见了一段没声的空白。
+        self.renew_before_it_bites();
         // 落盘排在切歌之前:没歌在播时用户照样会拧音量、换模式,那一次的改动不该拖到退出才写。
         self.persist();
         if self.player.now_playing().is_none() {
@@ -2113,10 +2158,11 @@ impl Worker {
             NoticeLevel::Info,
             format!("正在打开登录窗口({kind}),请完成授权"),
         );
-        let outcome = src.auth_login(&kind);
+        // 手动这一场人在等窗口,所以 silent 递假:无头那一轮万一谈不下来还要多耗十几秒。
+        let outcome = src.auth_login(&kind, false);
         let (succeeded, message) = match outcome {
             Ok(r) => {
-                self.emit(Event::Auth(r.status.clone()));
+                self.publish_auth(r.status.clone());
                 (r.succeeded, login_message(&r))
             }
             Err(e) => {
@@ -2136,11 +2182,11 @@ impl Worker {
         );
     }
 
-    /// 凭据被平台判死时,引擎自己再去谈一次登录。
+    /// 凭据被平台判死、或者眼看就要到期时,引擎自己再去谈一次登录。
     ///
     /// 另起线程而不是像手动那条一样直接调 `auth_login`:那一枪最长挂满 `LOGIN_WAIT`(300 秒),
     /// 压在主循环上等于三分钟里搜索、暂停、切歌全点不动。结果写进回执箱,由下一次心跳收。
-    fn auto_login(&mut self) {
+    fn auto_login(&mut self, why: AutoLogin) {
         // 已经有人在谈了:同时开两个授权窗口只会让用户不知道该扫哪一个。
         if self.login_reply.is_some() {
             return;
@@ -2163,7 +2209,14 @@ impl Worker {
         self.auto_login_at = Some(Instant::now());
         self.notice(
             NoticeLevel::Info,
-            format!("登录失效了,正在自动重新打开授权窗口({kind}),完成后会接着放"),
+            match why {
+                AutoLogin::Expired => {
+                    format!("登录失效了,正在自动静默续期({kind}),谈不成会弹授权窗口,完成后接着放")
+                }
+                AutoLogin::Preemptive => format!(
+                    "登录快到期,正在自动静默续期({kind}),浏览器里还留着登录态,通常不用你动手"
+                ),
+            },
         );
         let tx = self.tx.clone();
         let spawned = std::thread::Builder::new()
@@ -2173,16 +2226,17 @@ impl Worker {
                     reply,
                     handed: false,
                 };
-                let outcome = src.auth_login(&kind);
-                let (succeeded, message) = match &outcome {
+                // 自动这一场用户不在场:递 silent 真,宿主才会先去碰那个不建窗口的浏览器。
+                let outcome = src.auth_login(&kind, true);
+                let (succeeded, message, expires_at) = match &outcome {
                     Ok(r) => {
                         // 登录态直接用插件刚返回的这一份,再问一次 `auth_status` 只是多一趟往返。
                         let _ = tx.send(Event::Auth(r.status.clone()));
-                        (r.succeeded, login_message(r))
+                        (r.succeeded, login_message(r), r.status.expires_at.clone())
                     }
-                    Err(e) => (false, e.to_string()),
+                    Err(e) => (false, e.to_string(), None),
                 };
-                report.finish(succeeded, message);
+                report.finish(succeeded, message, expires_at);
             });
         // 线程起不来就当场认失败:回执箱得立刻摘掉,否则永远收不到货。
         if spawned.is_err() {
@@ -2201,11 +2255,13 @@ impl Worker {
             return;
         };
         self.login_reply = None;
-        self.finish_auto_login(outcome.succeeded, outcome.message);
+        self.finish_auto_login(outcome.succeeded, outcome.message, outcome.expires_at);
     }
 
     /// 自动登录那一场收场:收起登录卡,票换回来了就把队列推回去。
-    fn finish_auto_login(&mut self, succeeded: bool, message: String) {
+    fn finish_auto_login(&mut self, succeeded: bool, message: String, expires_at: Option<String>) {
+        // 新票的到期时刻得当场记下:不记就还是拿旧的那个数字判定「快到期」,十分钟后白弹一次。
+        self.auth_expires_at = expiry_secs(expires_at.as_deref());
         // 与手动那一条同一个说法:窗口已经让出来了,登录卡就该收起。
         self.emit(Event::LoginDone { succeeded });
         if !succeeded {
@@ -2222,13 +2278,34 @@ impl Worker {
         }
     }
 
+    /// 票快到期而歌正在放:提前一趟把窗口弹在用户还没听见沉默之前。
+    ///
+    /// 只在真的出声时提前谈——挂着不播的时候弹浏览器纯属打扰,而那张票反正还没用上。
+    /// 时刻未知(读不出、没登录、已经过去了)也不动:宁可等播放撞上判死由
+    /// [`Worker::report_play_error`] 兜底,也不要凭一个猜出来的数字去开窗口。
+    /// 该不该真的弹、隔多久能再弹,全在 [`Worker::auto_login`] 那几道闸里。
+    fn renew_before_it_bites(&mut self) {
+        let Some(at) = self.auth_expires_at else {
+            return;
+        };
+        // 账上记的是绝对时刻,要的不就是还剩下的那截。
+        let left = at - Utc::now().timestamp();
+        if left <= 0 || left >= PREEMPTIVE_RELOGIN_SECONDS {
+            return;
+        }
+        if self.player.now_playing().is_none() {
+            return;
+        }
+        self.auto_login(AutoLogin::Preemptive);
+    }
+
     fn verify(&mut self) {
         let Some(src) = self.need_source() else {
             return;
         };
         match src.auth_verify() {
             Ok(status) => {
-                self.emit(Event::Auth(status));
+                self.publish_auth(status);
                 self.notice(NoticeLevel::Info, "已联网校验登录态");
             }
             Err(e) => self.notice(NoticeLevel::Error, format!("登录态校验失败: {e}")),
@@ -2243,10 +2320,13 @@ impl Worker {
             Ok(()) => {
                 // 命名空间由宿主清空,插件里的内存会话随 logout 一起丢掉。
                 self.host.session_clear(&self.source_id);
-                self.emit(Event::Auth(AuthStatus {
+                // 浏览器里那份登录态也得跟着抹:不清它,下一次授权会免密跳回同一个账号,
+                // 「退出登录」就成了只删了会话文件、换个号都做不到的假动作。
+                self.host.clear_auth_profile();
+                self.publish_auth(AuthStatus {
                     state: AuthState::SignedOut,
                     ..Default::default()
-                }));
+                });
                 self.notice(NoticeLevel::Info, "已退出登录");
             }
             Err(e) => self.notice(NoticeLevel::Error, format!("退出登录失败: {e}")),
@@ -2259,7 +2339,7 @@ impl Worker {
             return;
         };
         if let Ok(status) = src.auth_status() {
-            self.emit(Event::Auth(status));
+            self.publish_auth(status);
         }
     }
 }
@@ -2323,6 +2403,16 @@ fn reconcile_persisted(src: &dyn SourceExtras, mut status: AuthStatus) -> AuthSt
         status.ephemeral = Some(false);
     }
     status
+}
+
+/// 把插件报的到期时刻折成 unix 秒。读不出来就给 `None`——不知道还剩多久,就别提前弹浏览器。
+///
+/// 音源那侧给的是 RFC3339(见 huawei 的 `status()`,它已经把两张票里较短的那个归一过了),
+/// 可插件与宿主之间只当一串字符传:留空、缺时区、写成毫秒都可能,这些一律当成「没说」。
+fn expiry_secs(raw: Option<&str>) -> Option<i64> {
+    DateTime::parse_from_rfc3339(raw?)
+        .ok()
+        .map(|at| at.timestamp())
 }
 
 /// 登录结果的补充说明:插件给了错误短句就用它,否则按 succeeded/persisted 组合描述。
@@ -2511,6 +2601,13 @@ mod tests {
         }
     }
 
+    /// 把 unix 秒写成音源那种 RFC3339。引擎读的就是这一串,折不出数等于音源没说。
+    fn rfc_at(secs: i64) -> String {
+        DateTime::<Utc>::from_timestamp(secs, 0)
+            .unwrap()
+            .to_rfc3339()
+    }
+
     impl PlayableSource for Fake {
         fn id(&self) -> &str {
             &self.desc.id
@@ -2640,8 +2737,12 @@ mod tests {
             self.note("persist");
             Ok(self.persist_ok)
         }
-        fn auth_login(&self, kind: &str) -> Result<AuthResult, SourceError> {
-            self.note(&format!("login:{kind}"));
+        fn auth_login(&self, kind: &str, silent: bool) -> Result<AuthResult, SourceError> {
+            // 流水里留下 loud/quiet:手动与自动各自该递哪一个,测试钉得住才有意义。
+            self.note(&format!(
+                "login:{kind}:{}",
+                if silent { "quiet" } else { "loud" }
+            ));
             if *self.login_err.lock().unwrap() {
                 return Err(SourceError::Canceled);
             }
@@ -2758,6 +2859,7 @@ mod tests {
             auto_skips: 0,
             login_reply: None,
             auto_login_at: None,
+            auth_expires_at: None,
             cmd: cmd_rx,
             tx: ev_tx,
         };
@@ -2832,7 +2934,7 @@ mod tests {
 
     #[test]
     fn announce_reports_descriptor_and_status() {
-        let (worker, rx, _, _) = harness(Some(Fake::default()));
+        let (mut worker, rx, _, _) = harness(Some(Fake::default()));
         worker.announce();
         let events = drain(&rx);
         let connected = find(events.clone(), |ev| match ev {
@@ -4243,8 +4345,8 @@ mod tests {
             }),
             Some(true)
         );
-        // 用的是 descriptor 里声明的登录方式。
-        assert!(trace_of(&calls).contains(&"login:webview".to_string()));
+        // 用的是 descriptor 里声明的登录方式;而用户主动点的这一场必须是有窗口的。
+        assert!(trace_of(&calls).contains(&"login:webview:loud".to_string()));
     }
 
     #[test]
@@ -4307,13 +4409,14 @@ mod tests {
         assert!(
             events.iter().any(|e| matches!(
                 e,
-                Event::Notice { message, .. } if message.contains("自动重新打开授权窗口")
+                Event::Notice { message, .. } if message.contains("自动静默续期")
             )),
             "判死当场就该自己去谈一次: {events:?}"
         );
-        wait_until(|| trace_of(&calls).contains(&"login:webview".to_string()));
+        // 自动那一场递的是「用户不在场」:丢了它,宿主只会无条件弹窗口。
+        wait_until(|| trace_of(&calls).contains(&"login:webview:quiet".to_string()));
         // 谈的过程中不许再开第二场,也不许手动那一次插进来:回调只有一个,多一个窗口就多一份顶替。
-        worker.auto_login();
+        worker.auto_login(AutoLogin::Expired);
         worker.handle(Command::Login);
         assert_eq!(login_calls(&trace_of(&calls)), 1);
         let events = drain(&rx);
@@ -4359,7 +4462,7 @@ mod tests {
         };
         let calls = fake.trace();
         let (mut worker, rx, _, _) = harness(Some(fake));
-        worker.auto_login();
+        worker.auto_login(AutoLogin::Expired);
         wait_reply(&mut worker);
         let events = drain(&rx);
         assert_eq!(
@@ -4378,7 +4481,7 @@ mod tests {
         );
         // 回执已经收下,但冷却窗没过:再撞一次也不重开。
         assert!(worker.login_reply.is_none());
-        worker.auto_login();
+        worker.auto_login(AutoLogin::Expired);
         assert_eq!(login_calls(&trace_of(&calls)), 1);
         assert!(worker.auto_login_at.is_some(), "试过就得记账");
     }
@@ -4390,10 +4493,131 @@ mod tests {
         fake.desc.capabilities.login_kinds.clear();
         let calls = fake.trace();
         let (mut worker, rx, _, _) = harness(Some(fake));
-        worker.auto_login();
+        worker.auto_login(AutoLogin::Expired);
         assert!(drain(&rx).is_empty(), "不该弹窗口也不该说一句空话");
         assert!(worker.login_reply.is_none(), "没起跑就不能占着回执箱");
         assert_eq!(login_calls(&trace_of(&calls)), 0);
+    }
+
+    /// 音源回的那串到期时刻得能折成一个能算减法的数。折不动就当它没说。
+    #[test]
+    fn an_expiry_string_becomes_a_countdown_or_nothing_at_all() {
+        assert_eq!(expiry_secs(None), None);
+        assert_eq!(expiry_secs(Some("")), None);
+        assert_eq!(expiry_secs(Some("an hour or so")), None);
+        // 同一个瞬间写成两个时区,折出来的秒数必须一模一样:提前量算的是差,不是局部时间。
+        assert_eq!(
+            expiry_secs(Some("2026-12-05T08:30:00+08:00")),
+            expiry_secs(Some("2026-12-05T00:30:00Z"))
+        );
+        assert!(expiry_secs(Some("2026-12-05T00:30:00Z")).is_some());
+    }
+
+    /// 票只剩十分钟而歌正在放:引擎不等播放撞上判死,自己先去谈一次重登。
+    #[test]
+    fn a_ticket_about_to_expire_while_playing_is_renewed_early() {
+        let at = Utc::now().timestamp() + 600;
+        let fake = Fake {
+            tracks: vec![track("t1", "正在放的歌")],
+            status: AuthStatus {
+                state: AuthState::SignedIn,
+                expires_at: Some(rfc_at(at)),
+                ..Default::default()
+            },
+            login: Arc::new(Mutex::new(Some(AuthResult {
+                succeeded: true,
+                persisted: true,
+                status: AuthStatus {
+                    state: AuthState::SignedIn,
+                    expires_at: Some(rfc_at(at + 3600)),
+                    ..Default::default()
+                },
+                error_code: None,
+                error_message: None,
+            }))),
+            ..Default::default()
+        };
+        let calls = fake.trace();
+        let (mut worker, rx, _, _) = harness(Some(fake));
+        // 开场那一读就该把到期时刻记进账上,否则心跳永远有个盲区。
+        worker.announce();
+        assert_eq!(worker.auth_expires_at, Some(at));
+        worker.handle(Command::Search { query: "q".into() });
+        worker.handle(Command::PlayFrom {
+            list: ListKind::Results,
+            index: 0,
+        });
+        assert!(worker.player.now_playing().is_some(), "得先真的有歌在放");
+        drain(&rx);
+        worker.tick();
+        let events = drain(&rx);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Notice { message, .. } if message.contains("登录快到期")
+            )),
+            "还剩十分钟就该提前去谈: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                Event::Notice { message, .. } if message.contains("登录失效")
+            )),
+            "票还没死,措辞不该说得像出了故障: {events:?}"
+        );
+        wait_until(|| trace_of(&calls).contains(&"login:webview:quiet".to_string()));
+    }
+
+    /// 还有大半张票、或者根本没在放:都不该把浏览器弹出来。提前谈只在两头都成立时才成立。
+    #[test]
+    fn a_fresh_ticket_and_an_idle_player_both_leave_the_browser_alone() {
+        let far = Utc::now().timestamp() + 3600;
+        let calls = {
+            let fake = Fake {
+                tracks: vec![track("t1", "正在放的歌")],
+                status: AuthStatus {
+                    state: AuthState::SignedIn,
+                    expires_at: Some(rfc_at(far)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let calls = fake.trace();
+            let (mut worker, rx, _, _) = harness(Some(fake));
+            worker.announce();
+            worker.handle(Command::Search { query: "q".into() });
+            worker.handle(Command::PlayFrom {
+                list: ListKind::Results,
+                index: 0,
+            });
+            assert!(worker.player.now_playing().is_some());
+            worker.tick();
+            drain(&rx);
+            assert_eq!(login_calls(&trace_of(&calls)), 0, "票还多得是,弹什么窗口");
+            calls
+        };
+        // 快到期但一首都没在放:等用户真要点开什么再说。
+        let fake = Fake {
+            tracks: vec![track("t1", "正在放的歌")],
+            status: AuthStatus {
+                state: AuthState::SignedIn,
+                expires_at: Some(rfc_at(Utc::now().timestamp() + 120)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let idle_calls = fake.trace();
+        let (mut worker, rx, _, _) = harness(Some(fake));
+        worker.announce();
+        assert_eq!(login_calls(&trace_of(&calls)), 0);
+        worker.tick();
+        assert!(worker.login_reply.is_none(), "没在放歌就不该占着回执箱");
+        assert!(
+            drain(&rx)
+                .iter()
+                .all(|e| !matches!(e, Event::Notice { .. }))
+        );
+        assert_eq!(login_calls(&trace_of(&idle_calls)), 0);
     }
 
     #[test]
@@ -4664,6 +4888,7 @@ mod tests {
             auto_skips: 0,
             login_reply: None,
             auto_login_at: None,
+            auth_expires_at: None,
             cmd: cmd_rx,
             tx: ev_tx,
         };

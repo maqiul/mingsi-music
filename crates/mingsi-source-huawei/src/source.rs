@@ -445,7 +445,10 @@ impl Source for HuaweiSource {
                 )));
             }
             *self.channel() = Some(call.detached());
-            self.host_log("info", "[acceptance] login started");
+            self.host_log(
+                "info",
+                &format!("[acceptance] login started silent={}", params.silent),
+            );
 
             let attempt = Attempt::new();
             let attempt_id = if params.attempt_id.is_empty() {
@@ -464,6 +467,7 @@ impl Source for HuaweiSource {
                 &attempt.authorize_url(),
                 domains,
                 rule,
+                params.silent,
             ) {
                 Ok(view) => view,
                 Err(error) => {

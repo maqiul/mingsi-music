@@ -24,7 +24,7 @@ use mingsi_proto::error::SourceError;
 use serde::{Deserialize, Serialize};
 
 use crate::events::Event;
-use crate::webauth::{self, Outcome};
+use crate::webauth::{self, Outcome, profile_under};
 
 /// 单个键值的体积上限(契约 §6.1 在 initialize 里宣告的数字)。
 pub const MAX_VALUE_BYTES: usize = 1024 * 1024;
@@ -75,18 +75,32 @@ pub fn noop_opener() -> BrowserOpener {
     Arc::new(|_| Ok(()))
 }
 
-/// 托管浏览器的登录动作:拉起一个带调试端口的临时实例,自己把回调接回来。
+/// 托管浏览器的登录动作:拉起一个带调试端口的实例,自己把回调接回来。
 /// 做成可注入的字段,理由与 [`BrowserOpener`] 一样:单测绝不能真的弹出窗口。
-pub type ManagedAuth = Arc<dyn Fn(&str, &CallbackRule, Duration) -> Outcome + Send + Sync>;
+///
+/// 末位那个 `bool` 是「这一轮用户不在场」:自动续期传真,实现就该先试不建窗口的那一轮。
+pub type ManagedAuth = Arc<dyn Fn(&str, &CallbackRule, Duration, bool) -> Outcome + Send + Sync>;
 
 /// 真的托管一轮授权。见 [`crate::webauth`]。
-pub fn managed_auth() -> ManagedAuth {
-    Arc::new(webauth::authorize)
+///
+/// `profile` 是浏览器那份可复用的登录目录:账号票一小时就到期,而刷新那一支平台不认,
+/// 能救的只有「上一轮登录的 cookie 还在,授权页自己跳回来」这一条 —— 所以它必须是个
+/// 活过多次授权的固定目录,而不是每次新建又随手删掉的临时目录。
+pub fn managed_auth(profile: impl Into<PathBuf>) -> ManagedAuth {
+    let dir = profile.into();
+    Arc::new(move |url, rule, wait, silent| {
+        // 静默那一轮由 webauth 自己兜底:无头谈不成会补一轮有窗口的,这里不必替它操心。
+        if silent {
+            webauth::authorize_quiet(url, rule, wait, &dir)
+        } else {
+            webauth::authorize_at(url, rule, wait, &dir)
+        }
+    })
 }
 
 /// 直接回答「接管不了」的桩。测试宿主用它,于是登录走的还是老那条:叫 opener + 等回填。
 pub fn stub_auth() -> ManagedAuth {
-    Arc::new(|_, _, _| Outcome::Fallback("测试宿主不接管浏览器".to_string()))
+    Arc::new(|_, _, _, _| Outcome::Fallback("测试宿主不接管浏览器".to_string()))
 }
 
 /// 一次待处理的登录请求:URL 由插件给出,回调由用户/系统浏览器交回。
@@ -163,10 +177,12 @@ impl Default for AppHost {
 }
 
 impl AppHost {
-    /// 带落盘的宿主:会话写在 `root/session-store.json`。
+    /// 带落盘的宿主:会话写在 `root/session-store.json`,登录用的浏览器 profile 在
+    /// `root/auth-profile`。
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         let store = root.join("session-store.json");
+        let profile = profile_under(&root);
         let this = Self {
             root,
             store,
@@ -175,7 +191,7 @@ impl AppHost {
             events: Mutex::default(),
             login_wait: LOGIN_WAIT,
             opener: system_opener(),
-            auth: managed_auth(),
+            auth: managed_auth(profile),
         };
         this.load();
         this
@@ -334,6 +350,24 @@ impl AppHost {
     /// 会话落盘位置(内存宿主返回空路径)。测试与状态展示用。
     pub fn store_path(&self) -> &Path {
         self.path()
+    }
+
+    /// 登录用的浏览器 profile 目录。内存宿主不碰磁盘,返回空路径。
+    pub fn auth_profile(&self) -> PathBuf {
+        if self.root.as_os_str().is_empty() {
+            return PathBuf::new();
+        }
+        profile_under(&self.root)
+    }
+
+    /// 退出登录时抹掉浏览器里那份登录态:会话清了,cookie 也该跟着走。
+    /// 返 `false` 说目录还被活着的浏览器压着,痕迹留在了磁盘上。
+    pub fn clear_auth_profile(&self) -> bool {
+        let dir = self.auth_profile();
+        if dir.as_os_str().is_empty() {
+            return true;
+        }
+        webauth::clear_profile_at(&dir)
     }
 
     /// 降级路径:把 URL 交给 UI 弹窗与系统浏览器,阻塞等人工回填。
@@ -530,10 +564,24 @@ impl HostServices for AppHost {
         params: WebviewOpenParams,
     ) -> Result<WebviewResult, SourceError> {
         let started = Instant::now();
-        let why = match (self.auth)(&params.url, &params.callback, self.login_wait) {
+        let why = match (self.auth)(
+            &params.url,
+            &params.callback,
+            self.login_wait,
+            params.silent,
+        ) {
             Outcome::Callback(url) => {
                 // 只说「拿到了」:那条地址里带着授权码,不进日志。
-                self.plugin_log(id, "info", "托管浏览器已接住登录回调");
+                // 静默那一轮要说得出区别:日志里少一次窗口,正是那套机制在起作用。
+                self.plugin_log(
+                    id,
+                    "info",
+                    if params.silent {
+                        "托管浏览器无头接住登录回调"
+                    } else {
+                        "托管浏览器已接住登录回调"
+                    },
+                );
                 return Ok(accepted(url));
             }
             Outcome::Abandoned(reason) => {
@@ -613,7 +661,31 @@ mod tests {
                 path: String::new(),
             },
             require_session_export: false,
+            silent: false,
         }
+    }
+
+    /// 静默一轮:引擎自动续期递下来的那个意图必须原样送到托管实现手上,
+    /// 否则宿主无从知道该不该先试不建窗口的那一轮。
+    fn quiet_params(attempt: &str) -> WebviewOpenParams {
+        WebviewOpenParams {
+            silent: true,
+            ..params(attempt)
+        }
+    }
+
+    #[test]
+    fn the_silent_flag_reaches_the_managed_impl() {
+        // 托管那一头收到的 flag 才是真消息:丢了它,自动续期就还是每小时闪一下窗口。
+        let seen = Arc::new(Mutex::new(vec![]));
+        let sink = seen.clone();
+        let host = AppHost::in_memory().with_auth(Arc::new(move |_, _, _, silent| {
+            sink.lock().unwrap().push(silent);
+            Outcome::Callback("hms://redirect_uri?code=S".into())
+        }));
+        host.webview_open("huawei", params("s1")).unwrap();
+        host.webview_open("huawei", quiet_params("s2")).unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![false, true]);
     }
 
     #[test]
@@ -798,7 +870,7 @@ mod tests {
         let hits = Arc::new(Mutex::new(0usize));
         let sink = hits.clone();
         let host = host
-            .with_auth(Arc::new(move |_, _, _| outcome.clone()))
+            .with_auth(Arc::new(move |_, _, _, _| outcome.clone()))
             .with_opener(Arc::new(move |_: &str| {
                 *sink.lock().unwrap() += 1;
                 Ok(())
@@ -865,7 +937,7 @@ mod tests {
         let sink = hits.clone();
         let host = AppHost::in_memory()
             .with_login_wait(wait)
-            .with_auth(Arc::new(move |_, _, limit| {
+            .with_auth(Arc::new(move |_, _, limit, _| {
                 std::thread::sleep(limit.min(wait));
                 Outcome::Fallback("没找到浏览器".into())
             }))

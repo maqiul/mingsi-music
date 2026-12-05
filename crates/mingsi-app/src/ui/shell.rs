@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use chrono::Local;
 use crossbeam_channel::Receiver;
 use gpui::{
     App, Bounds, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
@@ -19,11 +20,12 @@ use gpui_widgets::{SearchInput, TextInput, ToastConfig, ToastHost, text_input::I
 use mingsi_proto::types::Track;
 
 use crate::appearance::{self, LyricSpot, Prefs, WindowFrame};
-use crate::engine::EngineHandle;
+use crate::engine::{EngineHandle, PREEMPTIVE_RELOGIN_SECONDS};
 use crate::events::{Command, Event, NoticeLevel};
 use crate::host::AppHost;
 use crate::state::{MAX_NOTICES, Tab, ViewState};
 
+use super::account::renew_line;
 use super::lyric_window::{LyricAsk, lyric_bounds};
 use super::lyrics::{SCALE_MAX, SCALE_MIN, Strip, bump_scale, strip_text};
 use super::signals::clip_callback;
@@ -187,6 +189,7 @@ impl Shell {
             scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             account_open: false,
+            countdown_shown: None,
             picker_row: None,
             naming: None,
             confirm_del: None,
@@ -255,6 +258,28 @@ impl Shell {
                 .is_some_and(|song| !song.lyrics.is_empty())
     }
 
+    /// 倒计时那一行有没有跳出新的数字。见 [`Shell::beat`]。
+    ///
+    /// 只在菜单展开时算:合着的浮层没人看,不该为它每秒重画一次整窗。
+    /// 已经进了提前量、或者远到不数秒的那几档没有会走的数字,自然也不催。
+    fn countdown_ticked(&mut self) -> bool {
+        let shown = if self.account_open {
+            renew_line(
+                self.state.auth.expires_at.as_deref(),
+                Local::now(),
+                PREEMPTIVE_RELOGIN_SECONDS,
+            )
+            .and_then(|line| line.clock)
+        } else {
+            None
+        };
+        // 只有「新数字且不是空」才催:菜单刚合上那一下也从 Some 变成了 None,
+        // 但那时已经没人在看,重画一次纯属多余。
+        let changed = shown.is_some() && shown != self.countdown_shown;
+        self.countdown_shown = shown;
+        changed
+    }
+
     /// 一跳:抽干事件 → 跟随状态往前推一步 → 真有变化才重绘 → 把新提示说出口 → 兜剪贴板。
     pub(super) fn beat(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
@@ -272,6 +297,11 @@ impl Shell {
         // 手动翻阅到点就交还给播放时钟。这一步只能放在心跳里:渲染不该改状态,
         // 而暂停时再没有别的东西会催一次重绘 —— 不接这一跳,歌词就永远停在用户翻开的地方。
         if self.lyric_follow.expire(Instant::now()) {
+            changed = true;
+        }
+        // 账号菜单里那行倒计时是自己走的,引擎与播放都不会为它发一条事件。
+        // 菜单开着时由心跳补这一跳:数字换了才催重绘,没换就一次都不催。
+        if self.countdown_ticked() {
             changed = true;
         }
         // 提示到点自己走:控件库的 ToastHost 自带计时器,宿主只负责把新的一条投进去。

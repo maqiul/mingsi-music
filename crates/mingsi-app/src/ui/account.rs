@@ -18,7 +18,7 @@ use super::cover::{cover_ink, cover_tint};
 use super::icons::{Glyph, glyph};
 use super::signals::member_note;
 use super::tone::muted_text;
-use super::{fs, rad};
+use super::{MONO, fs, rad};
 
 /// 登录态标签该配什么颜色的角标。过期与未知都得跳出来,不能跟「已登录」同色。
 pub fn auth_tag(state: AuthState) -> (&'static str, TagColor) {
@@ -75,6 +75,68 @@ pub(super) fn expiry_note(expires_at: Option<&str>, now: DateTime<Local>) -> Opt
         at.format("%Y-%m-%d"),
         left.num_days()
     ))
+}
+
+/// 自动续期那一行拆成两段给。数字与话术不能挤在同一只 `div` 里:只有纯数字该走
+/// 等宽(见 [`MONO`]),中文塞进去只会回退成另一套字形,字距反而更乱。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RenewLine {
+    /// 前半句,不带数字。
+    pub words: String,
+    /// 逐秒递减的剩余时间。远到不必数秒、或者已经在谈的时候都是 `None`。
+    pub clock: Option<String>,
+}
+
+/// 自动续期那一行:引擎会在到期前 `lead` 秒自己再去谈一次授权,把那一刻数给人看。
+///
+/// 这一行存在的理由:账号票实测只活一小时,若界面只说「已于某时刻到期」,用户读到的就是
+/// 「这东西每小时都会坏」。实际上那一次续期根本不需要他动手,所以得把**还有多久去谈**
+/// 摆在人前面。而且那必须是个真在走的秒数——「约 14 分钟」这种话隔十分钟再看还是同一句,
+/// 等于没说。到期时刻读不出来就整行不说,编一个时刻比不说更坏。
+pub(super) fn renew_line(
+    expires_at: Option<&str>,
+    now: DateTime<Local>,
+    lead: i64,
+) -> Option<RenewLine> {
+    let at = DateTime::parse_from_rfc3339(expires_at?).ok()?;
+    // 先折到与 `now` 同一时区再做减法:算的是本机钟表上的几点,拿 UTC 串接出来就错了。
+    let local = at.with_timezone(now.offset());
+    if local.signed_duration_since(now).num_seconds() <= 0 {
+        // 票已经死透了:这时候该说的是「已于何时到期」,再数一个续期倒计时就是谎话。
+        return None;
+    }
+    let renew = local - chrono::Duration::seconds(lead);
+    let left = renew.signed_duration_since(now);
+    if left.num_seconds() <= 0 {
+        // 已经进了提前量:那一刻正有人在谈,报具体秒数只是下一个心跳的事。
+        return Some(RenewLine {
+            words: "正在自动续期,通常不用你动手".to_string(),
+            clock: None,
+        });
+    }
+    if left.num_days() >= 1 {
+        // 够一天就不数秒了:那种票离「马上要谈」还远,报个日期比一个跳到天亮的数字有用。
+        return Some(RenewLine {
+            words: format!("将于 {} 自动续期", renew.format("%m-%d %H:%M")),
+            clock: None,
+        });
+    }
+    Some(RenewLine {
+        words: "自动续期还剩".to_string(),
+        clock: Some(countdown(left.num_seconds())),
+    })
+}
+
+/// 把剩余秒数说成一只会走的钟:不足一小时是 `mm:ss`,过了才加一格小时。
+/// 分钟补零是必要的——不补的话「5 分」与「55 分」宽度不同,数字每跳一秒整句就左右抖一次。
+pub(super) fn countdown(left: i64) -> String {
+    let left = left.max(0);
+    let (hours, mins, secs) = (left / 3600, (left % 3600) / 60, left % 60);
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
 }
 
 /// 图片错误只分类,不把 GPUI 错误里的 URL、查询参数或响应正文带进日志。
@@ -207,6 +269,33 @@ impl Shell {
         // 插件已经把到期时刻归一成 RFC3339,这里只负责翻成人话;读不出来就整行不占位。
         if let Some(note) = expiry_note(self.state.auth.expires_at.as_deref(), Local::now()) {
             menu = menu.child(div().text_xs().text_color(muted_text()).child(note));
+        }
+        // 自动续期:一小时一张的账号票不该让人以为「每小时都得重新登录」。
+        // 提前量用的就是引擎那个常量,界面与引擎不能各说一套。
+        // 数字单独一只 `div`:它在走,等宽才撑得住不跳字。
+        if let Some(line) = renew_line(
+            self.state.auth.expires_at.as_deref(),
+            Local::now(),
+            crate::engine::PREEMPTIVE_RELOGIN_SECONDS,
+        ) {
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .text_xs()
+                .text_color(muted_text())
+                .child(line.words);
+            if let Some(clock) = line.clock {
+                row = row.child(
+                    div()
+                        .font_family(MONO)
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .child(clock),
+                );
+            }
+            menu = menu.child(row);
         }
         // 会员等级这个数平台不报,所以只能说身份:匿名下缺了哪些内容,摊开讲一句。
         // 已登录时这一行整个不占位 —— 编不出等级还要硬说,就成了谎话。

@@ -77,9 +77,22 @@ fn trace_clock(now: Instant) -> f64 {
     (now - start).as_secs_f64() * 1000.0
 }
 
-/// 一帧:距上一帧多久、这一帧把歌词推到了哪儿、歌词那一块自己花了多久,
-/// 以及平台怎么看这个窗口(在前台吗、还在被呈现吗)。后两项决定 33ms 那道闸门吃没吃。
-pub(super) fn trace_frame(start: Instant, here: f64, scroll: f32, act: bool, vis: bool) {
+/// 一帧:距上一帧多久、这一帧把歌词推到了哪儿、歌词那一块自己花了多久、在唱那一字此刻
+/// 大出多少、整行的排版宽度走了多少、那一字被填到几分亮,以及平台怎么看这个窗口(在前台吗、
+/// 还在被呈现吗)。后两项决定 33ms 那道闸门吃没吃。`row` 是为了回答另一个问题:字变大时
+/// 兄弟字有没有被挤着走;`fill` 回答的是:尺寸不动的那几帧里,有没有别的东西在动。
+// 参数多是因为这一行就是要一次看完所有量:拆成结构体只是为了一枚临时探针多建一个类型。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn trace_frame(
+    start: Instant,
+    here: f64,
+    scroll: f32,
+    gain: f32,
+    row: f32,
+    fill: f32,
+    act: bool,
+    vis: bool,
+) {
     if !traced() {
         return;
     }
@@ -90,7 +103,7 @@ pub(super) fn trace_frame(start: Instant, here: f64, scroll: f32, act: bool, vis
         prev.map(|at| (now - at).as_secs_f64() * 1000.0)
     });
     eprintln!(
-        "t={:.0} frame gap={gap:?} cost={cost:.2} act={act} vis={vis} here={here:.3} scroll={scroll:.2}",
+        "t={:.0} frame gap={gap:?} cost={cost:.2} act={act} vis={vis} here={here:.3} scroll={scroll:.2} gain={gain:.2} row={row:.2} fill={fill:.3}",
         trace_clock(now)
     );
 }
@@ -340,6 +353,10 @@ pub struct Shell {
     detail_scroll: ScrollHandle,
     /// 顶栏账号胶囊的气泡菜单是否展开。`Popover` 是受控组件,得有人替它记住。
     account_open: bool,
+    /// 菜单里那行倒计时上一次画出去的秒数。心跳本来只在状态真变了才重画,而倒计时
+    /// 是自己往前走的,引擎与播放都不会为它发事件——于是由这一格替它补那一秒一跳。
+    /// 菜单一合上就作废:不在眼前的数字不该占心跳。
+    countdown_shown: Option<String>,
     /// 行尾「加入歌单」的选单开在哪一行。同一时刻只允许一个开着,
     /// 否则长列表往下翻会留下一堆没人收的浮层。
     picker_row: Option<(ListKind, usize)>,
