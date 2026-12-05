@@ -2,7 +2,7 @@
 ;
 ; 形态与参考稿一致:每用户安装,不弹 UAC,卸载信息写进当前用户的「应用和功能」。
 ; 路径与版本由 packaging/package-windows.ps1 用 /D 传进来,别在脚本里写死。
-;   /DVERSION=0.2.0  /DSTAGE=<暂存目录>  /DOUTFILE=<setup.exe 完整路径>  /DESTSIZE=<KB>
+;   /DVERSION=0.2.1  /DSTAGE=<暂存目录>  /DOUTFILE=<setup.exe 完整路径>  /DESTSIZE=<KB>
 !include "MUI2.nsh"
 
 !ifndef VERSION

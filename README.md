@@ -20,14 +20,14 @@
 
 ```bash
 # Windows:双击安装,只写当前用户,不需要管理员权限
-mingsi-music-0.2.0-win64-setup.exe
+mingsi-music-0.2.1-win64-setup.exe
 
 # Debian / Ubuntu
-sudo apt install ./mingsi-music_0.2.0_amd64.deb
+sudo apt install ./mingsi-music_0.2.1_amd64.deb
 mingsi-music
 
 # macOS:拖进「应用程序」即可
-open mingsi-music-0.2.0-macos-arm64.dmg
+open mingsi-music-0.2.1-macos-arm64.dmg
 ```
 
 ## 从源码构建
@@ -55,7 +55,7 @@ Linux 编译期需要的系统包见 [.github/workflows/ci.yml](.github/workflow
 发版方式是打标签,剩下的交给 Actions:
 
 ```bash
-git tag v0.2.0 && git push origin v0.2.0   # release.yml 三平台出包并发布 GitHub Release
+git tag v0.2.1 && git push origin v0.2.1   # release.yml 三平台出包并发布 GitHub Release
 ```
 
 ## 目录

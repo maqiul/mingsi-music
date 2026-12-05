@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/mingsi-proto", "crates/mingsi-plugin", "crates/mingsi-library", "crates/mingsi-lyrics", "crates/mingsi-player", "crates/mingsi-source-huawei", "crates/mingsi-app"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 # gpui-widgets 0.3 要求 1.89,tray-icon 0.25 要求 1.90;应用层与机制层同仓,
 # 于是统一抬到这一条线上。本地与 CI 的工具链都比它新。
