@@ -1,11 +1,14 @@
 use super::CLIP_MAX;
-use super::account::{auth_display_name, auth_tag, expiry_note, shows_menu};
+use super::account::{
+    RenewLine, auth_display_name, auth_tag, countdown, expiry_note, renew_line, shows_menu,
+};
 use super::cover::{cover_ink, cover_mark, cover_tint};
 use super::icons::{Glyph, Seg, parse_path, parse_svg, place, segs, span, tab_glyph};
 use super::lyrics::{
-    Follow, RESUME_AFTER, Rhythm, Run, SCALE_MAX, SCALE_MIN, SCALE_STEP, Strip, bump_scale,
-    focus_line, focus_runs, focus_span, follow_scroll, karaoke, line_fraction, row_alpha, row_tops,
-    scroll_ceiling, second_line, strip_text, visible_rows,
+    Follow, GLIDE_SECONDS, RESUME_AFTER, Rhythm, Run, SCALE_MAX, SCALE_MIN, SCALE_STEP, Strip,
+    WORD_GAIN, WORD_GLOW_FROM, WORD_LIFE_MAX, WORD_LIFE_MIN, bump_scale, emphasis, focus_line,
+    focus_runs, focus_span, follow_scroll, karaoke, line_slide, mix, row_alpha, row_tops,
+    scroll_ceiling, second_line, strip_text, visible_rows, word_fill, word_lighten, word_progress,
 };
 use super::settings::{CLOSES, close_rows};
 use super::signals::{clip_callback, member_note, notice_of, quality_gap, refresh_of};
@@ -19,9 +22,9 @@ use crate::appearance::{
     CloseAction, DEFAULT_FONT_SIZE, DEFAULT_RADIUS, FONT_STEPS, Radius, WindowFrame,
 };
 use crate::events::{Command, Event, NoticeLevel, Playing, Quality};
-use crate::state::{Notice, Tab, ViewState};
+use crate::state::{Notice, Tab, ViewState, active_line_at};
 use chrono::{DateTime, Local};
-use gpui::{point, px};
+use gpui::{Hsla, point, px};
 use gpui_widgets::TagColor;
 use mingsi_proto::types::Artist;
 use mingsi_proto::types::{Access, Album, AuthState, LyricLine, Track, Word};
@@ -242,7 +245,7 @@ fn follow_scroll_glides_between_rows() {
     // 还没开口:第一行正好落在焦点线上。
     assert_eq!(follow_scroll(&tops, None, 0.0), 0.0);
     assert_eq!(follow_scroll(&tops, Some(0), 0.0), 0.0);
-    // 行内走了一半就是槽高的一半 —— 这一条是「连续」的全部含义。
+    // 比例走了一半就是槽高的一半 —— 像素这一头的映射是线性的,缓动全在 `line_slide` 那里。
     assert_eq!(follow_scroll(&tops, Some(0), 0.5), rhythm.row / 2.);
     assert_eq!(follow_scroll(&tops, Some(1), 1.0), rhythm.row * 2.);
     // 越界下标不能 panic,也只是「没得推」,不会推出个负数。
@@ -262,22 +265,79 @@ fn follow_scroll_glides_between_rows() {
 }
 
 #[test]
-fn line_fraction_stops_at_the_last_line() {
+fn line_slide_hops_then_parks() {
     let line = |time: f64| LyricLine {
         time,
         text: "啊".into(),
         ..Default::default()
     };
     let lines = vec![line(10.0), line(14.0), line(16.0)];
-    assert_eq!(line_fraction(&lines, 0, 12.0), 0.5);
-    assert_eq!(line_fraction(&lines, 0, 9.0), 0.0, "还没到就停在行首");
-    assert_eq!(line_fraction(&lines, 0, 99.0), 1.0, "过了就钳住");
+    // 刚到行首还停在原地,过半就是半数走完。
+    assert_eq!(line_slide(&lines, 0, 10.0), 0.0, "还没起步");
+    assert!(
+        (line_slide(&lines, 0, 10.0 + GLIDE_SECONDS as f64 / 2.0) - 0.5).abs() < 0.01,
+        "缓动的中点该落在半分处"
+    );
+    // 滑完就在下一行的行顶钉住 —— 剩下那五六秒不动,正是要的效果。
+    // 以前把一段位移摊到整行上,屏幕上就是每秒八像素的慢爬,眼睛只看得见栅格阶梯。
+    assert_eq!(line_slide(&lines, 0, 12.0), 1.0, "滑完就该钉在下一行行顶");
+    assert_eq!(line_slide(&lines, 0, 99.0), 1.0, "过了就钳住");
+    // 行太短就把窗口收到本行的一半:说唱半秒一句,滑行不许拖到下一句之后。
+    let rap = vec![line(0.0), line(0.4), line(0.8)];
+    assert_eq!(line_slide(&rap, 0, 0.2), 1.0, "0.2 秒就该滑完");
     // 最后一行没有下一行可算,给 0:让尾句停在焦点线上,而不是在结尾的长静音里飘出画面。
-    assert_eq!(line_fraction(&lines, 2, 20.0), 0.0);
-    // 时间轴是平的非递增(坏数据),也不能算出一个飞出去的位置。
+    assert_eq!(line_slide(&lines, 2, 20.0), 0.0);
+    // 时间轴非递增(坏数据),也不能算出一个飞出去的位置。
     let broken = vec![line(10.0), line(10.0)];
-    assert_eq!(line_fraction(&broken, 0, 30.0), 0.0);
-    assert_eq!(line_fraction(&broken, 9, 30.0), 0.0);
+    assert_eq!(line_slide(&broken, 0, 30.0), 0.0);
+    assert_eq!(line_slide(&broken, 9, 30.0), 0.0);
+}
+
+#[test]
+fn the_slide_meets_the_next_line_without_a_jump() {
+    let line = |time: f64| LyricLine {
+        time,
+        text: "啊".into(),
+        ..Default::default()
+    };
+    // 长行与说唱短行混排:每一种边界都得接得上。
+    let lines = vec![
+        line(0.0),
+        line(6.0),
+        line(12.0),
+        line(12.4),
+        line(12.8),
+        line(18.0),
+    ];
+    let tops = row_tops(&lines, Rhythm::stage());
+    let scroll = |position: f64| {
+        let active = active_line_at(&lines, position);
+        let slide = active.map_or(0.0, |ix| line_slide(&lines, ix, position));
+        follow_scroll(&tops, active, slide)
+    };
+    for ix in 0..lines.len() - 1 {
+        let edge = lines[ix + 1].time;
+        // 边界前一帧与后一帧的像素位置几乎相同:换行不是硬跳。
+        // 播放位置在边界上抖几十毫秒(采样换轨就是会抽这一下),抖掉的也只是不到一个像素。
+        let (before, after) = (scroll(edge - 0.01), scroll(edge));
+        assert!(
+            (before - after).abs() < 0.05,
+            "第 {ix} 行接不住下一行: {before} vs {after}"
+        );
+    }
+    // 整条时间轴按一帧一跳扫过去:永不回退,单帧增幅不超过一个槽。
+    let rhythm = Rhythm::stage();
+    let mut previous = 0.0;
+    let mut position = 0.0;
+    while position <= 18.0 {
+        let here = scroll(position);
+        assert!(
+            here >= previous && here - previous <= rhythm.row + 0.01,
+            "{position}: {here} vs {previous}"
+        );
+        previous = here;
+        position += 0.01;
+    }
 }
 
 #[test]
@@ -404,24 +464,27 @@ fn only_the_word_being_sung_grows() {
     let span = focus_span(&line, Some(1)).unwrap();
     assert_eq!(&body[span.clone()], "上", "区间就是正在唱那一字的字节");
     assert_eq!(span.end, sung, "放大段的尾正好接在已唱切点上");
-    let runs = focus_runs(&body, sung, Some(span), 20.);
+    let runs = focus_runs(&body, sung, &[(span.clone(), WORD_GAIN)], None, 20.);
     assert_eq!(
         runs,
         vec![
             Run {
                 range: 0..6,
                 size: 20.,
-                lit: true
+                lit: true,
+                glow: None
             },
             Run {
                 range: 6..9,
                 size: 24.,
-                lit: true
+                lit: true,
+                glow: None
             },
             Run {
                 range: 9..15,
                 size: 20.,
-                lit: false
+                lit: false,
+                glow: None
             },
         ],
         "已唱过的其余字回到基础字号,只有正在唱的那一个大 4px"
@@ -442,27 +505,30 @@ fn only_the_word_being_sung_grows() {
 fn a_line_without_a_word_axis_splits_only_by_color() {
     // 退化成只按颜色切两段,谁也不比谁大。
     assert_eq!(
-        focus_runs("乌云上的雪", 6, None, 20.),
+        focus_runs("乌云上的雪", 6, &[], None, 20.),
         vec![
             Run {
                 range: 0..6,
                 size: 20.,
-                lit: true
+                lit: true,
+                glow: None
             },
             Run {
                 range: 6..15,
                 size: 20.,
-                lit: false
+                lit: false,
+                glow: None
             },
         ]
     );
     // 一个字都没唱:整行暗着,而不是消失。
     assert_eq!(
-        focus_runs("乌云", 0, None, 20.),
+        focus_runs("乌云", 0, &[], None, 20.),
         vec![Run {
             range: 0..6,
             size: 20.,
-            lit: false
+            lit: false,
+            glow: None
         }]
     );
 }
@@ -472,22 +538,24 @@ fn a_stale_or_ragged_span_cannot_grow_unsung_text() {
     // 换歌的那一两帧:文本已经换成新句,下标还是上一首算出来的。
     // 这时候宁可退回「只按颜色切」,也不能把放大顶到没唱到的字上去。
     assert_eq!(
-        focus_runs("乌云上的雪", 3, Some(9..15), 20.),
+        focus_runs("乌云上的雪", 3, &[(9..15, WORD_GAIN)], None, 20.),
         vec![
             Run {
                 range: 0..3,
                 size: 20.,
-                lit: true
+                lit: true,
+                glow: None
             },
             Run {
                 range: 3..15,
                 size: 20.,
-                lit: false
+                lit: false,
+                glow: None
             },
         ]
     );
     // 切在 UTF-8 中间的下标会往回退到边界:不 panic,也不丢字。
-    let runs = focus_runs("乌云", 4, Some(1..4), 20.);
+    let runs = focus_runs("乌云", 4, &[(1..4, WORD_GAIN)], None, 20.);
     let body: String = runs
         .iter()
         .map(|run| "乌云"[run.range.clone()].to_string())
@@ -496,6 +564,334 @@ fn a_stale_or_ragged_span_cannot_grow_unsung_text() {
     assert!(
         runs.iter().all(|run| run.size == 20. || run.lit),
         "没唱到的字不该被放大"
+    );
+}
+
+#[test]
+fn the_word_size_ramps_instead_of_popping() {
+    let word = |time: f64, text: &str| Word {
+        time,
+        text: text.into(),
+    };
+    let line = LyricLine {
+        time: 0.0,
+        text: "乌云上的雪".into(),
+        words: vec![word(0.0, "乌云"), word(1.0, "上"), word(2.0, "的雪")],
+        ..Default::default()
+    };
+    // 一秒的字:接力只占前半秒,所以峰值正好落在字正中间。
+    let ramp = 0.5;
+    // 起唱那一瞬本字还没涨,只有上一字在退 —— 满档交接,不是空着弹起来。
+    let hop = emphasis(&line, Some(1), 1.0, None);
+    assert_eq!(hop.len(), 1, "本字增量为 0,不该占段");
+    assert_eq!(hop[0].0, 0..6);
+    assert!(
+        (hop[0].1 - WORD_GAIN).abs() < 0.01,
+        "刚交接时上一字该是满档"
+    );
+    // 接力走到一半就在半分处,而且只此一家:没有一个字会越过那一档。
+    let mid = emphasis(&line, Some(1), 1.0 + ramp / 2.0, None);
+    assert_eq!(mid.len(), 2, "接力正当中,两个字各挂一半");
+    assert!(
+        mid.iter()
+            .all(|(_, gain)| (gain - WORD_GAIN / 2.0).abs() < 0.05),
+        "两个字都该正好退/涨到半分: {mid:?}"
+    );
+    assert!(
+        mid.iter().all(|(_, gain)| *gain <= WORD_GAIN + 0.01),
+        "哪个字都不许大过那一档"
+    );
+    // 走到字中间就该整档接到手上:此后这个字一直是最大的那个,直到下一个字开口。
+    let center = emphasis(&line, Some(1), 1.0 + ramp, None);
+    assert_eq!(center.len(), 1, "到这一刻上一字该退干净");
+    assert!(
+        (center[0].1 - WORD_GAIN).abs() < 0.01,
+        "峰值要落在字正中间,不是落在字界上"
+    );
+    // 后半段保持顶格:眼睛看到的就是眼下唱的那个字在最大,不是追在后面的那一格。
+    assert!(
+        (emphasis(&line, Some(1), 1.7, None)[0].1 - WORD_GAIN).abs() < 0.01,
+        "唱到后半段它仍该是最大的那个"
+    );
+    // 涨与退同速:接力全程两个字加起来恒是一档。上一个字让出多少,下一个就拿走多少。
+    for step in 0..=10 {
+        let marks = emphasis(&line, Some(1), 1.0 + ramp * step as f64 / 10.0, None);
+        let sum: f32 = marks.iter().map(|(_, gain)| *gain).sum();
+        assert!(
+            (sum - WORD_GAIN).abs() < 0.01,
+            "第 {step} 档加起来是 {sum},不是 {WORD_GAIN}"
+        );
+    }
+    // 边界两侧一模一样:换字不是「先掉回基础字号再弹回来」。
+    assert_eq!(
+        emphasis(&line, Some(0), 1.0, None),
+        emphasis(&line, Some(1), 1.0, None),
+        "跨过一个字界,段界与增量都不该同帧变两次"
+    );
+    // 字比接力还短时根本够不到顶,退场就从够着的地方退。
+    let fast = LyricLine {
+        time: 0.0,
+        text: "一二三四".into(),
+        words: vec![word(0.0, "一"), word(0.05, "二"), word(3.0, "三")],
+        ..Default::default()
+    };
+    let short = emphasis(&fast, Some(1), 0.05, None);
+    assert_eq!(
+        short,
+        emphasis(&fast, Some(0), 0.05, None),
+        "一段接力都没走完的短字,退场也得接上"
+    );
+    assert!(short[0].1 < WORD_GAIN, "0.05 秒够不到顶");
+    // 但也不许快过下限:字只唱 0.05 秒,那一档仍按下限的速度流完,而不是闪一下。
+    let slow = emphasis(&fast, Some(0), 0.025, None);
+    assert!(
+        (slow[0].1 - WORD_GAIN * (0.025 / WORD_LIFE_MIN)).abs() < 0.01,
+        "0.025 秒只该走完整段的零头: {:?}",
+        slow[0].1
+    );
+    // 交完棒就停在顶格上:上一字已经退干净,不再逐帧变戏法。
+    let done = emphasis(&fast, Some(1), 1.5, None);
+    assert_eq!(done.len(), 1, "上一字早该退干净");
+    assert!(
+        (done[0].1 - WORD_GAIN).abs() < 0.01,
+        "本字这一段该顶格: {}",
+        done[0].1
+    );
+    // 没开口、没有逐字轴、下标越界:一段都不给,视图退回「只按颜色切」。
+    assert!(emphasis(&line, None, 1.0, None).is_empty());
+    assert!(emphasis(&line, Some(9), 1.0, None).is_empty());
+    let plain = LyricLine {
+        time: 0.0,
+        text: "乌云".into(),
+        ..Default::default()
+    };
+    assert!(emphasis(&plain, Some(0), 1.0, None).is_empty());
+}
+
+#[test]
+fn a_line_is_never_fully_still_while_it_is_sung() {
+    // 用户说的「一顿一顿」就是涨到位就死住。这一条钉的是眼下真正想要的东西:
+    // 相邻两帧里至少有一件事在变 —— 尺寸流完了还有填色接着走,整行不许突然静下来。
+    let word = |time: f64, text: &str| Word {
+        time,
+        text: text.into(),
+    };
+    let line = LyricLine {
+        time: 0.0,
+        text: "乌云上的雪".into(),
+        words: vec![word(0.0, "乌云"), word(1.0, "上"), word(3.0, "的雪")],
+        ..Default::default()
+    };
+    let ends = Some(5.0);
+    let shot = |position: f64| {
+        (
+            emphasis(&line, Some(1), position, ends),
+            word_fill(&line, Some(1), position, ends),
+        )
+    };
+    // 「上」这一字要唱两秒:字号 0.6 秒就流完了,余下的 1.4 秒全靠填色在动。
+    let mut previous = shot(1.0);
+    let mut position = 1.0 + 1.0 / 60.0;
+    let mut still = 0usize;
+    while position < 2.99 {
+        let here = shot(position);
+        still += usize::from(here == previous);
+        previous = here;
+        position += 1.0 / 60.0;
+    }
+    assert_eq!(still, 0, "两秒的长音里一帧都不该完全静止");
+    // 填色确实是逐帧递进的:起唱时那点底,让位时才整亮。
+    assert!(word_lighten(word_fill(&line, Some(1), 1.0, ends)) < 1.0);
+    assert!((word_lighten(word_fill(&line, Some(1), 3.0, ends)) - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn the_fill_walks_the_whole_word_while_the_size_clamps() {
+    let word = |time: f64, text: &str| Word {
+        time,
+        text: text.into(),
+    };
+    let line = LyricLine {
+        time: 0.0,
+        text: "乌云上的雪".into(),
+        words: vec![word(0.0, "乌云"), word(1.0, "上"), word(3.0, "的雪")],
+        ..Default::default()
+    };
+    // 同一个 1.6 秒:字号那一头的接力封顶在 WORD_LIFE_MAX,填色却要走满整整两秒。
+    assert!(
+        (word_progress(&line, Some(1), 1.0 + WORD_LIFE_MAX as f64, None) - 1.0).abs() < 1e-6,
+        "两秒的长音也只拿 {WORD_LIFE_MAX} 秒接档,再多就不跟了"
+    );
+    assert!(
+        (word_fill(&line, Some(1), 1.0 + WORD_LIFE_MAX as f64, None) - 0.3).abs() < 1e-6,
+        "填色这才走了三成"
+    );
+    assert!((word_fill(&line, Some(1), 3.0, None) - 1.0).abs() < 1e-6);
+    // 起唱不是从零亮:留个底才看得出「有新字开口」,让位时才整亮。越界与坏数据都钳住。
+    assert!((word_lighten(0.0) - WORD_GLOW_FROM).abs() < 1e-6);
+    assert!((word_lighten(1.0) - 1.0).abs() < 1e-6);
+    assert!((word_lighten(9.0) - 1.0).abs() < 1e-6);
+    assert_eq!(word_lighten(f32::NAN), WORD_GLOW_FROM);
+    // 没开口 / 下标越界 / 没有逐字轴:进度一律是 0,视图退回「只按颜色切」。
+    assert_eq!(word_fill(&line, None, 2.0, None), 0.0);
+    assert_eq!(word_fill(&line, Some(9), 2.0, None), 0.0);
+    let plain = LyricLine {
+        time: 0.0,
+        text: "乌云".into(),
+        ..Default::default()
+    };
+    assert_eq!(word_fill(&plain, Some(0), 1.0, None), 0.0);
+    assert_eq!(word_progress(&plain, Some(0), 1.0, None), 0.0);
+}
+
+#[test]
+fn the_word_being_filled_is_always_its_own_segment() {
+    // 填色那一段必须单独成段,否则它会被并进「已经唱完」那一整块,进度就白算了。
+    let body = "乌云上的雪";
+    assert_eq!(
+        focus_runs(body, 9, &[], Some((6..9, 0.4)), 20.),
+        vec![
+            Run {
+                range: 0..6,
+                size: 20.,
+                lit: true,
+                glow: None
+            },
+            Run {
+                range: 6..9,
+                size: 20.,
+                lit: true,
+                glow: Some(0.4)
+            },
+            Run {
+                range: 9..15,
+                size: 20.,
+                lit: false,
+                glow: None
+            },
+        ],
+        "一档尺寸都没涨,也照样要单独切出来"
+    );
+    // 空区间当作没有:不许把整行吞成一段。
+    assert_eq!(focus_runs(body, 9, &[], Some((9..9, 0.5)), 20.).len(), 2);
+    // 尺寸与填色落在同一个字上时,那一段既大又带着进度。
+    let runs = focus_runs(body, 9, &[(6..9, WORD_GAIN)], Some((6..9, 1.0)), 20.);
+    assert_eq!(
+        runs[1],
+        Run {
+            range: 6..9,
+            size: 24.,
+            lit: true,
+            glow: Some(1.0)
+        }
+    );
+}
+
+#[test]
+fn mixing_colors_walks_a_straight_line() {
+    let ink = Hsla {
+        h: 0.2,
+        s: 0.1,
+        l: 0.2,
+        a: 1.0,
+    };
+    let lit = Hsla {
+        h: 0.5,
+        s: 0.4,
+        l: 0.9,
+        a: 0.5,
+    };
+    let near = |got: Hsla, want: Hsla| {
+        (got.h - want.h).abs() < 1e-5
+            && (got.s - want.s).abs() < 1e-5
+            && (got.l - want.l).abs() < 1e-5
+            && (got.a - want.a).abs() < 1e-5
+    };
+    assert!(near(mix(ink, lit, 0.0), ink), "0 就是原来那个色");
+    assert!(near(mix(ink, lit, 1.0), lit), "1 就是目标那个色");
+    assert!(
+        near(
+            mix(ink, lit, 0.5),
+            Hsla {
+                h: 0.35,
+                s: 0.25,
+                l: 0.55,
+                a: 0.75,
+            }
+        ),
+        "中点该在正中间"
+    );
+    // 坏数据一律当「还没开始」,不许把颜色甩出范围(甩出去就是整行发白)。
+    assert!(near(mix(ink, lit, f32::NAN), ink));
+    assert!(near(mix(ink, lit, -2.0), ink));
+    assert!(near(mix(ink, lit, 7.0), lit));
+}
+
+#[test]
+fn the_last_word_of_a_line_gives_up_before_the_hop() {
+    let word = |time: f64, text: &str| Word {
+        time,
+        text: text.into(),
+    };
+    let line = LyricLine {
+        time: 0.0,
+        text: "乌云上的雪".into(),
+        words: vec![word(0.0, "乌云"), word(1.0, "上"), word(2.0, "的雪")],
+        ..Default::default()
+    };
+    // 下一行 3.0 秒才起:行末那个字只有 2.0~3.0 这一秒可活,而涨与退各占一半 ——
+    // 于是它是个对称鼓包,正好在字中间顶格,又在换行那一帧归零。
+    let ends = Some(3.0);
+    let mid = emphasis(&line, Some(2), 2.5, ends);
+    assert!(
+        (mid[0].1 - WORD_GAIN).abs() < 0.01,
+        "鼓包该正正落在字中间: {}",
+        mid[0].1
+    );
+    let easing = emphasis(&line, Some(2), 2.9, ends);
+    assert!(
+        easing[0].1 < 1.0,
+        "离换行只剩 0.1 秒,该退到零头: {}",
+        easing[0].1
+    );
+    let last = emphasis(&line, Some(2), 2.99, ends);
+    assert!(last[0].1 < 0.2, "换行前最后一帧就该几乎是零: {}", last[0].1);
+    // 换行那一帧正好退干净:旧行整行落到基础字号,不该有从顶格直落的那一下。
+    assert!(
+        emphasis(&line, Some(2), 3.0, ends).is_empty(),
+        "换行时必须已经归零"
+    );
+    // 整秒扫到换行:每帧的变化量有限,不许出现跳格。
+    // 要盯的是行末那一字自己的增量:交接那一帧排第一的是「上一字在退」,取第一段会量错人。
+    let tail = focus_span(&line, Some(2)).unwrap();
+    let gain_of = |position: f64| -> f32 {
+        emphasis(&line, Some(2), position, ends)
+            .into_iter()
+            .find(|(span, _)| *span == tail)
+            .map_or(0.0, |(_, gain)| gain)
+    };
+    let mut previous = 0.0f32;
+    let mut secs = 2.0;
+    let mut peak = 0.0f32;
+    while secs <= 3.0 {
+        let gain = gain_of(secs);
+        assert!(gain <= WORD_GAIN + 0.01, "{secs:.2} 越过了那一档: {gain}");
+        assert!(
+            (gain - previous).abs() < 0.5,
+            "{secs:.2} 这一帧跳了 {previous} -> {gain}"
+        );
+        peak = peak.max(gain);
+        previous = gain;
+        secs += 0.01;
+    }
+    assert!(
+        (peak - WORD_GAIN).abs() < 0.01,
+        "一秒的行不多不少,正中间顶格: {peak}"
+    );
+    // 最后一行没有下一行可参照:不猜止点,那个字就一直顶格到歌曲结束。
+    assert!(
+        (emphasis(&line, Some(2), 2.9, None)[0].1 - WORD_GAIN).abs() < 0.01,
+        "不知道行什么时候结束,就别提前收"
     );
 }
 
@@ -734,6 +1130,75 @@ fn expiry_note_counts_days_above_a_day_and_hours_below() {
     assert_eq!(expiry_note(None, now), None);
     assert_eq!(expiry_note(Some(""), now), None);
     assert_eq!(expiry_note(Some("20261208073421"), now), None);
+}
+
+#[test]
+fn the_renew_line_counts_down_to_the_auto_login_moment() {
+    let now = local_noon("2026-12-01");
+    let lead = crate::engine::PREEMPTIVE_RELOGIN_SECONDS;
+    // 还剩 45 分钟到期,而引擎提前 15 分钟就会自己去谈:数的该是那一段。
+    assert_eq!(
+        renew_line(Some("2026-12-01T12:45:00+00:00"), now, lead),
+        Some(RenewLine {
+            words: "自动续期还剩".to_string(),
+            clock: Some("30:00".to_string()),
+        })
+    );
+    // 只剩一分钟也给得出秒数,不再退回「约 1 分钟」那种隔十分钟再看还是同一句的话。
+    // 拿 `now` 推一个时刻出来,免得断言里的钟表时刻随本机时区漂。
+    let nearly = (now + chrono::Duration::seconds(16 * 60)).to_rfc3339();
+    assert_eq!(
+        renew_line(Some(&nearly), now, lead)
+            .unwrap()
+            .clock
+            .as_deref(),
+        Some("01:00"),
+        "只剩一分钟也要把秒数数下去"
+    );
+    // 进了提前量就不数了:那一刻正有人在谈。
+    assert_eq!(
+        renew_line(Some("2026-12-01T12:10:00+00:00"), now, lead),
+        Some(RenewLine {
+            words: "正在自动续期,通常不用你动手".to_string(),
+            clock: None,
+        })
+    );
+    // 已经到期:不说倒计时,那一行的说法交给 expiry_note。
+    assert_eq!(
+        renew_line(Some("2026-12-01T11:00:00+00:00"), now, lead),
+        None
+    );
+    // 满一小时也照数,只是多开一格小时;档位前缀不变。三点十分到期,提前十五分钟去谈。
+    let hours = renew_line(Some("2026-12-01T15:10:00+00:00"), now, lead).unwrap();
+    assert_eq!(hours.words, "自动续期还剩");
+    assert_eq!(hours.clock.as_deref(), Some("2:55:00"));
+    // 整一天以上不数秒:报个日期。具体的钟表时刻随本机时区变,所以只钉头尾。
+    let days = renew_line(Some("2026-12-04T15:10:00+00:00"), now, lead).unwrap();
+    assert!(
+        days.words.starts_with("将于 "),
+        "不该跳回倒计时那一档: {:?}",
+        days.words
+    );
+    assert!(days.words.ends_with("自动续期"), "{}", days.words);
+    assert!(days.words.contains('-'), "该把日历日带进来");
+    assert_eq!(days.clock, None, "一天以外不给人一只跳到天亮的钟");
+    // 读不出来的到期时刻宁可整行不说。
+    assert_eq!(renew_line(None, now, lead), None);
+    assert_eq!(renew_line(Some("20261208073421"), now, lead), None);
+}
+
+#[test]
+fn the_countdown_pads_minutes_and_opens_an_hour_slot() {
+    assert_eq!(countdown(0), "00:00");
+    assert_eq!(countdown(9), "00:09");
+    assert_eq!(countdown(65), "01:05");
+    assert_eq!(countdown(600), "10:00");
+    assert_eq!(countdown(3599), "59:59");
+    // 满一小时才多开一格,而且分钟与秒仍然补零——宽度不能一跳一变。
+    assert_eq!(countdown(3600), "1:00:00");
+    assert_eq!(countdown(3661), "1:01:01");
+    // 负数当 0:倒计时不该倒数出「-1:-1」这种东西。
+    assert_eq!(countdown(-7), "00:00");
 }
 
 #[test]

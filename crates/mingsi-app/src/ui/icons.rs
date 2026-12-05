@@ -252,7 +252,7 @@ pub(super) fn segs(kind: Glyph) -> &'static [Seg] {
     &SEGMENTS[kind as usize]
 }
 
-/// 画一个图标（描边）。盒子由调用方给宽高,内部按短边等比缩放,所以正圆按钮里不会变形。
+/// 画一个图标(描边)。盒子由调用方给宽高,内部按短边等比缩放,所以正圆按钮里不会变形。
 pub fn glyph(kind: Glyph, size: f32, color: Hsla) -> impl IntoElement {
     draw(kind, size, color, false)
 }

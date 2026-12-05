@@ -22,8 +22,9 @@ use super::buttons::Control;
 use super::cover::cover_mark;
 use super::icons::Glyph;
 use super::lyrics::{
-    Rhythm, focus_line, focus_runs, focus_span, follow_scroll, karaoke, line_fraction, row_alpha,
-    row_tops, scroll_ceiling, second_line, visible_rows,
+    Rhythm, WORD_GAIN, emphasis, focus_line, focus_runs, focus_span, follow_scroll, karaoke,
+    line_slide, mix, row_alpha, row_tops, scroll_ceiling, second_line, visible_rows, word_fill,
+    word_lighten,
 };
 use super::tint::{average_rgb, fallback_page_colors, page_colors};
 use super::{
@@ -39,6 +40,9 @@ const MIN_STAGE: f32 = 160.;
 /// 滚轮按「行」报增量时,一行折成多少像素。多数鼠标一次三行,合 90 —— 正好是
 /// 一屏换两行的手感。
 const WHEEL_LINE: f32 = 30.;
+/// 每行歌词左右各留的内边距。判断「这一句会不会被放大挤到折行」时要把它从可用宽度里
+/// 扣掉,所以它必须与行上那处 `.px()` 是同一个数。改一处就得改另一处。
+const RUN_PAD: f32 = 12.;
 
 /// 歌词舞台能吃到的像素高。绝对定位要在渲染当下就把每行的 y 报出来,量不到父节点
 /// (gpui 没有「布局完成后回调」这一说),所以只能从窗口内容高往上减:页头、播放条、
@@ -181,12 +185,16 @@ impl Shell {
             .into_any_element()
     }
 
-    /// 播放页顶行:只有一颗收起键和一句模式名。音质角标撤了 —— 播放条上已经有一枚,
-    /// 再在页顶右上角挂一个,页头就又变成「左一个右一个」。
+    /// 播放页顶行:左端一颗收起键加一句模式名,右端一颗缩小键。音质角标撤了 ——
+    /// 播放条上已经有一枚,再在页顶右上角挂一个,页头就又变成「左一个右一个」。
+    ///
+    /// 缩小键排在页头右端而不是窗口那个角上:页头与正文同在一个定宽容器里,键贴到窗口边上
+    /// 就成了唯一跑在容器外的东西,与左端那组不同宽也不同高。摆在这一行的尽头,
+    /// 它跟的还是「这一页的右上角」—— 日常那一屏的窗口键也在标题栏右端,同一个读法。
     ///
     /// 这一行兼作整页唯一的拖窗区:这一屏不摆标题栏,不给它 Drag 就没有任何地方能把窗口
     /// 按住不松拖走。它走的是系统那套标题栏语义,所以空白处能拖、双击会最大化。
-    /// 代价是 Drag 会吞掉它范围内的一切点击,左边那组控件必须 `occlude` 挖个洞。
+    /// 代价是 Drag 会吞掉它范围内的一切点击,左右两组键都得 `occlude` 挖个洞。
     pub(super) fn player_head(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .flex_none()
@@ -194,6 +202,7 @@ impl Shell {
             .flex()
             .flex_row()
             .items_center()
+            .justify_between()
             .px_6()
             .window_control_area(WindowControlArea::Drag)
             .child(
@@ -207,7 +216,7 @@ impl Shell {
                         "player-close",
                         Control::side(Glyph::ChevronDown, true),
                         cx,
-                        |this, cx| {
+                        |this, _, cx| {
                             this.player_page = false;
                             cx.notify();
                         },
@@ -219,6 +228,19 @@ impl Shell {
                             .text_color(theme::text_heading())
                             .child("播放器模式"),
                     ),
+            )
+            .child(
+                div()
+                    .occlude()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(self.control(
+                        "player-min",
+                        Control::side(Glyph::WinMin, true),
+                        cx,
+                        |_, window, _| window.minimize_window(),
+                    )),
             )
             .into_any_element()
     }
@@ -319,10 +341,10 @@ impl Shell {
         let view_h = stage_height(window);
         let focus = focus_line(view_h);
         let active = self.state.active_lyric_line();
-        // 行间连续插值:引擎半秒才回一条位置,不插的话歌词就是半秒抽一下。
+        // 停在焦点行,只在换行那一下往上滑一格:位移压在 0.35 秒里才跑得出连续的动作。
         let here = self.state.lyric_now();
-        let frac = active.map_or(0.0, |ix| line_fraction(lines, ix, here));
-        let follow = follow_scroll(&tops, active, frac);
+        let slide = active.map_or(0.0, |ix| line_slide(lines, ix, here));
+        let follow = follow_scroll(&tops, active, slide);
         let bound = scroll_ceiling(&tops, view_h, focus);
         // 用户翻开了就先不抢:这一帧的偏移还在,亮度也抬一档。
         let now = Instant::now();
@@ -358,6 +380,10 @@ impl Shell {
                 cx.notify();
             }));
 
+        // TEMP 诊断:在唱那一字这一帧大出多少、整行被撑到多宽、它又被填到几分亮。查删。
+        let mut peak = 0.0f32;
+        let mut row_width = 0.0f32;
+        let mut shine = 0.0f32;
         for ix in start..end {
             let height = tops[ix + 1] - tops[ix];
             // 槽高 0 的是空白行:它们不占地方,也没什么可画的。
@@ -391,13 +417,13 @@ impl Shell {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .px_3()
+                .px(px(RUN_PAD))
                 .rounded(rad(RAD_CTRL))
                 .cursor(CursorStyle::PointingHand)
                 .hover(|style| style.bg(theme::fill_quaternary()))
                 .text_color(ink)
                 .on_click(cx.listener(move |this, _, _, cx| this.send(Command::Seek { secs }, cx)));
-            // 当前行:按逐字轴分成「已唱 / 未唱」两段染两种颜色,在唱那一字再大一号。
+            // 当前行:按逐字轴分成「已唱 / 未唱」两段染两种颜色,在唱那一字再逐帧长一号。
             // 副行不参与逐字:译文与拼音没有逐字时间轴,拿原文的切点去切它是瞎猜。
             let main = if is_active {
                 let (text, sung) = karaoke(line, word);
@@ -407,19 +433,61 @@ impl Shell {
                     ..theme::text_heading()
                 };
                 // 放大只能按段做:gpui 的 `HighlightStyle` 没有 `font_size`,一个 `StyledText`
-                // 内部改不了单个字的大小。
-                let runs = focus_runs(&text, cut, focus_span(line, word), rhythm.base);
+                // 内部改不了单个字的大小。增量来自 [`emphasis`]:正在涨的那个字与
+                // 刚退回去的那个字各算一份,而不是在唱那一字整档到位。
+                // 下一行的起点也要进去:行末那个字没人接手,得让它在换行前自己退干净。
+                let ends = lines.get(ix + 1).map(|next| next.time);
+                // 长到快贴边的句子不做尺寸放大,只做填色:一档增量一撑就折行,
+                // 那比少一大字难看得多。汉字一个字正好一个 em,「字数 × 字号」就是基础宽度。
+                let tight = text.chars().count() as f32 * rhythm.base + WORD_GAIN * 3.
+                    > PLAYER_PANE_W - RUN_PAD * 2.;
+                let marks = if tight {
+                    Vec::new()
+                } else {
+                    emphasis(line, word, here, ends)
+                };
+                peak = marks.iter().fold(0.0f32, |acc, (_, gain)| acc.max(*gain));
+                // 填色走的是这个字整段寿命,不钳速度:长音也在一路亮上去,
+                // 一行里总有哪一处在动。只靠尺寸是不够的 —— 它涨完就停在那儿。
+                shine = word_lighten(word_fill(line, word, here, ends));
+                let fill = focus_span(line, word).map(|span| (span, shine));
+                let runs = focus_runs(&text, cut, &marks, fill, rhythm.base);
+                // 基础宽度 proxy:一个字算一个 em,拉丁字母会算少些。取 min 才量得准
+                // 「排版到底动没」—— 这一段与上一段同宽,说明兄弟字没被挤着走。查删。
+                row_width = runs
+                    .iter()
+                    .map(|run| {
+                        text[run.range.clone()].chars().count() as f32 * run.size.min(rhythm.base)
+                    })
+                    .sum();
                 row.font_weight(FontWeight::BOLD).child(
                     div()
                         .flex()
                         .flex_wrap()
-                        .items_center()
+                        // 基线对齐,不是垂直居中:居中的话被放大的那个字会往下坐一格,
+                        // 整行就它没站在线上 —— 说不出来但一眼能看见的「怪」。
+                        .items_baseline()
                         .justify_center()
                         .children(runs.into_iter().map(|run| {
+                            let body = text[run.range].to_string();
+                            // 正在唱那一字在暗与亮之间连续地走,其余段照旧整块染。
+                            let tone = match run.glow {
+                                Some(value) => mix(ink, lit, value),
+                                None => {
+                                    if run.lit {
+                                        lit
+                                    } else {
+                                        ink
+                                    }
+                                }
+                            };
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .text_size(px(run.size))
-                                .text_color(if run.lit { lit } else { ink })
-                                .child(text[run.range].to_string())
+                                .text_color(tone)
+                                .child(body)
+                                .into_any_element()
                         })),
                 )
             } else {
@@ -444,6 +512,9 @@ impl Shell {
             now,
             here,
             scroll,
+            peak,
+            row_width,
+            shine,
             window.is_window_active(),
             window.is_visible(),
         );

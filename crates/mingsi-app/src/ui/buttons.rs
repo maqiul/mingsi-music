@@ -6,7 +6,7 @@
 
 use gpui::{
     AnyElement, Context, CursorStyle, ElementId, Hsla, InteractiveElement, IntoElement,
-    ParentElement, SharedString, Styled, div, prelude::*, px,
+    ParentElement, SharedString, Styled, Window, div, prelude::*, px,
 };
 use gpui_widgets::{Tooltip, theme};
 
@@ -115,12 +115,14 @@ pub(super) fn win_glyph(kind: Glyph, group: SharedString, invert_on_hover: bool)
 impl Shell {
     /// 圆形控制键。`fill` 是主按钮(中性实心圆),其余是纯图标。
     /// 不用 `Button`:图标按钮没有标签可写,而 30px 的圆里也塞不下「上一首」三个字。
+    /// 回调里带上 `Window`:最小化、最大化这类键只能从窗口本身发起,`Context` 隔着层拿不到。
+    /// 用不上的调用点收个 `_` 就行,不值得为它再写第二副键。
     pub(super) fn control(
         &self,
         key: &'static str,
         spec: Control,
         cx: &mut Context<Self>,
-        on: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        on: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> AnyElement {
         let Control {
             kind,
@@ -153,7 +155,7 @@ impl Shell {
                 d.hover(|style| style.bg(theme::fill()))
             })
             .when(enabled, |d| {
-                d.on_click(cx.listener(move |this, _, _, cx| on(this, cx)))
+                d.on_click(cx.listener(move |this, _, window, cx| on(this, window, cx)))
             });
         btn.child(glyph(kind, size * 0.5, ink)).into_any_element()
     }

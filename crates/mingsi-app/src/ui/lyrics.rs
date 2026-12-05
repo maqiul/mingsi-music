@@ -1,7 +1,7 @@
-//! 歌词排版的纯函数们:行槽高度、连续滚动、边缘渐隐、逐字分段、以及手动翻阅的恢复。
+//! 歌词排版的纯函数们:行槽高度、换行滑行、边缘渐隐、逐字分段、以及手动翻阅的恢复。
 //!
 //! 这里没有一样东西碰界面:全是「给它歌词 + 一个秒数,它还你该画哪几行、各在哪儿、
-//! 多亮、多大」。于是滚动是否连续、尾句会不会自己飘走、用户翻开的歌词几秒后交还给
+//! 多亮、多大」。于是换行滑得开滑不开、尾句会不会自己飘走、用户翻开的歌词几秒后交还给
 //! 播放时钟,这些最容易在真机上出问题的规矩,全部能离线钉住。
 //!
 //! **槽高与字号解耦**是这一套的地基:行的高度只由「有没有副行」决定,字号在槽内变。
@@ -12,6 +12,7 @@
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
+use gpui::Hsla;
 use mingsi_proto::types::LyricLine;
 
 /// 非当前行的基础可见度。0.38 是扫读够用的下限 —— 再低就成了「背景纹理」而不是歌词。
@@ -116,10 +117,27 @@ pub fn row_tops(lines: &[LyricLine], r: Rhythm) -> Vec<f32> {
     tops
 }
 
-/// 当前行内的播放进度 0~1。下一行的时间就是当前行的结束时间。
-/// 最后一行、或时间轴非递增(坏数据)时给 0:让尾句停在焦点线上,
-/// 而不是在结尾的长静音里慢慢飘出画面。
-pub fn line_fraction(lines: &[LyricLine], active: usize, position: f64) -> f32 {
+/// smoothstep:两端速度都是 0,起与落都不带刀口。喂 NaN 给 0 —— 坏数据不许把动画甩出范围。
+fn ease01(t: f32) -> f32 {
+    if t.is_nan() || t <= 0.0 {
+        return 0.0;
+    }
+    let t = t.min(1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 换行滑行的时长(秒)。一段位移摊满整行六七秒,屏幕上是每秒 8 像素的慢爬:
+/// 落在整像素栅格上就是「停几十毫秒、跳一格」,比干脆不动更像卡顿 —— 前台实测
+/// 每 80~200ms 才挪动一个像素。压进 0.35 秒则是 160 像素每秒,眼睛读得出「在滑」。
+/// 其余时间歌词是停着的,一动不动反倒干净。
+pub const GLIDE_SECONDS: f32 = 0.35;
+
+/// 当前行的滑行比例 0~1:换行之后在 [`GLIDE_SECONDS`] 里从 0 缓动到 1,此后一直是 1。
+/// 下一行的时间就是当前行的结束时间。最后一行、或时间轴非递增(坏数据)时给 0:
+/// 让尾句停在焦点线上,而不是在结尾的长静音里慢慢飘出画面。
+///
+/// 缓动取 smoothstep:两端速度都是 0,起滑与落定都不带刀口。
+pub fn line_slide(lines: &[LyricLine], active: usize, position: f64) -> f32 {
     let Some(start) = lines.get(active).map(|l| l.time) else {
         return 0.0;
     };
@@ -132,23 +150,32 @@ pub fn line_fraction(lines: &[LyricLine], active: usize, position: f64) -> f32 {
     if span.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return 0.0;
     }
-    (((position - start) / span) as f32).clamp(0.0, 1.0)
+    let gone = (position - start) as f32;
+    // 同一个 `partial_cmp` 写法:还没到行首(或数据里混进了 NaN)都停在行首不动。
+    if gone.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+        return 0.0;
+    }
+    // 滑行必须赶在本行结束前跑完,否则换行时还剩一截没走,那一下就是硬跳。
+    // 说唱里半秒一句,窗口就跟着缩到 0.2 秒 —— 位移不变,速度自己上去。
+    let window = GLIDE_SECONDS.min(span as f32 * 0.5);
+    ease01(gone / window)
 }
 
 /// 跟着播放走到哪儿了:把歌词条往上推多少像素。行 i 的屏幕位置就是
 /// `focus_line(view_h) + tops[i] - scroll`,所以这里只管推进,不管焦点在哪。
 ///
-/// 在当前行与下一行之间按 `frac` 插值,所以句子是一路滑过去的,而不是每跳到下一行
-/// 猛地位移一次 —— 引擎 500ms 才回一条位置,不插值的话屏幕就是半秒一抽。
+/// `slide` 出自 [`line_slide`]:停在当前行的行顶,只在换行那一小段里向下一行滑。
+/// 滑满到的正是下一行的行顶,而下一行起步也从那里开始 —— 两段数值在边界上相接,
+/// 所以换行不生跳变。播放位置在边界上来回抖几十毫秒,抖掉的也只是不到一个像素。
 /// 还没开口(`active` 是 None)时返回 0,第一行正好落在焦点线上。
-pub fn follow_scroll(tops: &[f32], active: Option<usize>, frac: f32) -> f32 {
+pub fn follow_scroll(tops: &[f32], active: Option<usize>, slide: f32) -> f32 {
     let Some(a) = active else {
         return 0.0;
     };
     // `tops` 恒比行数长一,所以这两处越界只在畸形输入下发生。
     let here = tops.get(a).copied().unwrap_or(0.0);
     let next = tops.get(a + 1).copied().unwrap_or(here);
-    here + (next - here) * frac.clamp(0.0, 1.0)
+    here + (next - here) * slide.clamp(0.0, 1.0)
 }
 
 /// 当前行行顶该落在视口里的哪一条水平线上。
@@ -321,7 +348,112 @@ pub fn karaoke(line: &LyricLine, active_word: Option<usize>) -> (String, usize) 
 
 /// 正在唱的那一字比同行其余字大多少像素。只加一档:一行里只有一个字在长,
 /// 大过了头整行会被挤得左右抖。
-const WORD_GAIN: f32 = 4.0;
+pub const WORD_GAIN: f32 = 4.0;
+/// 一档增量流完所用的最短时间(秒)。说唱里半个字一闪,再快就只剩闪烁了。
+pub const WORD_LIFE_MIN: f32 = 0.12;
+/// 一档增量流完所用的最长时间(秒)。长音不该拿一整句去涨,过了这一格就算顶格。
+pub const WORD_LIFE_MAX: f32 = 0.6;
+/// 正在唱那一字起唱时已有的亮度。留个底:从全暗涨上去,头几帧看不出有新字开口,
+/// 而它同时正在长 —— 两件事对不上,动画就散了。
+pub const WORD_GLOW_FROM: f32 = 0.35;
+
+/// 把可能来自坏时钟的数收拾进 0~1。NaN 一律当作「还没开始」,不许把动画甩出范围。
+fn unit(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// 一个字把那一档接过来该用多久:取它实际被唱时长的一半,再钳在一上下限里。
+///
+/// 以前这是一个写死的常数(0.18 秒),于是每个字都是「啪一下涨满、然后死住」——
+/// 实测约三分之二的帧里字号一点也没变。跟字长才能做到匀速接力:眼睛看到的一直是
+/// 「在长」,而不是一下一下的脉冲。
+///
+/// 只取一半是为了让峰值落在字正中间:交接跨在两个字界两侧,各占一半 ——
+/// 既不提前(那个字还没出口),也不拖后(眼睛已经看到下一个字了)。取满整段的话,
+/// 正在唱那一字只在自己后半段才大起来,整条质量始终追在歌声后面一格,看着就是「慢半拍」。
+fn word_life(held: f32) -> f32 {
+    (held.max(0.0) * 0.5).clamp(WORD_LIFE_MIN, WORD_LIFE_MAX)
+}
+
+/// 正在唱那一字的寿命尽头,也就是它该把档交出去的那一刻:下一个字的起唱时刻。
+/// 行末那个字没有下一个字,拿 `ends_at` 顶上;连 `ends_at` 也没有(最后一行)就只
+/// 给它一个上限,不猜这首歌什么时候完。
+fn word_hand(line: &LyricLine, at: usize, ends_at: Option<f64>) -> f64 {
+    let start = line.words[at].time;
+    line.words
+        .get(at + 1)
+        .map(|next| next.time)
+        .or(ends_at)
+        .unwrap_or(start + WORD_LIFE_MAX as f64)
+}
+
+/// 一档增量在本字身上走到哪儿了:0 刚起唱,1 已经整档接到手上。字号只由它派生。
+///
+/// 字号与亮度共用一条进度派生出来的两个数,它们是同一件事的两面 ——
+/// 「这个字正在被唱出来」。交接处不留缝:本字的寿命尽头就是下一个字的起唱时刻。
+pub fn word_progress(
+    line: &LyricLine,
+    active: Option<usize>,
+    position: f64,
+    ends_at: Option<f64>,
+) -> f32 {
+    let Some(at) = active else {
+        return 0.0;
+    };
+    let Some(word) = line.words.get(at) else {
+        return 0.0;
+    };
+    // 两次取时钟可能差出几微秒,`age` 因此会是极小的负数,`unit` 那一头按 0 吃。
+    let age = (position - word.time) as f32;
+    let held = (word_hand(line, at, ends_at) - word.time) as f32;
+    unit(age / word_life(held))
+}
+
+/// 正在唱那一字被填到几分亮:走的是它整段被唱的时长,**不钳速度**。
+///
+/// 字号那一头钳了上限,长音涨完就停住;亮度这一头不钳,长音也就一路在亮 ——
+/// 一行里始终有一处在动,「流动感」是靠这个而不是靠尺寸撑出来的。
+pub fn word_fill(
+    line: &LyricLine,
+    active: Option<usize>,
+    position: f64,
+    ends_at: Option<f64>,
+) -> f32 {
+    let Some(at) = active else {
+        return 0.0;
+    };
+    let Some(word) = line.words.get(at) else {
+        return 0.0;
+    };
+    let held = (word_hand(line, at, ends_at) - word.time) as f32;
+    if held <= 0.0 {
+        // 两个字挤在同一时刻:没有过程可走,直接给到位。
+        return 1.0;
+    }
+    unit((position - word.time) as f32 / held)
+}
+
+/// 填色进度换算成亮度系数:起唱先给个底,再一路涨到整亮。
+pub fn word_lighten(fill: f32) -> f32 {
+    WORD_GLOW_FROM + (1.0 - WORD_GLOW_FROM) * unit(fill)
+}
+
+/// 两个颜色的线性插值。gpui 不替我们混色,而逐字填色得在暗与亮之间连续地走。
+/// 这里两端是同一主题里的暗色与亮色,色相差得不远,直插不会绕出怪色。
+pub fn mix(from: Hsla, to: Hsla, t: f32) -> Hsla {
+    let t = unit(t);
+    let lerp = |a: f32, b: f32| a + (b - a) * t;
+    Hsla {
+        h: lerp(from.h, to.h),
+        s: lerp(from.s, to.s),
+        l: lerp(from.l, to.l),
+        a: lerp(from.a, to.a),
+    }
+}
 
 /// 一行里连续同字号同亮度的那一截词。视图一段一个 inline `div`,各带自己的 `size`。
 /// 不带 `Copy`:`Range` 只能 `Clone`。
@@ -329,10 +461,14 @@ const WORD_GAIN: f32 = 4.0;
 pub struct Run {
     /// 段在文本里的字节区间,恒落在字符边界上。
     pub range: Range<usize>,
-    /// 这一段的字号,只有正在唱那一段加过一档。
+    /// 这一段的字号:基础值,或叠上 [`emphasis`] 给某一字的那一档增量。
     pub size: f32,
     /// 唱过了没有:唱过的染亮色,还没唱到的留暗色。
     pub lit: bool,
+    /// 正在唱那一字才有的填色进度:0 是刚开口,1 是该让位了。`None` 是普通段,
+    /// 照 `lit` 整亮或整暗。以前这个字也是一开口就整档刷亮 —— 一行里同时有
+    /// 两件事在跳,眼睛只看得见跳,看不见流。
+    pub glow: Option<f32>,
 }
 
 /// 把一个可能落在字符中间的下标往前挪到最近的边界:`&text[a..b]` 切在 UTF-8 中间是直接 panic。
@@ -363,46 +499,125 @@ pub fn focus_span(line: &LyricLine, active: Option<usize>) -> Option<Range<usize
     None
 }
 
+/// 上一字自己最高能涨到哪儿:时长够就顶格,不够就从够着的地方退。
+/// 说唱里一个字只唱 0.05 秒,它那一档本来就不该满;硬要满就会先「啪」地补一下。
+fn word_peak(held: f64) -> f32 {
+    let held = held.max(0.0) as f32;
+    WORD_GAIN * (held / word_life(held)).min(1.0)
+}
+
+/// 当前行里正在「涨」与正在「退」的那一两个词:字节区间 + 此刻该叠上去的字号增量。
+///
+/// 这是一条**匀速接力**的三角波,不是「涨满就死住」的脉冲:上一字让出多少,本字就拿走多少,
+/// 两者相加恒是一档 —— 那一档的尺寸从不在同一帧里凭空消失,也不会在顶格上干等。
+/// 交接在本字的前半段走完,所以本字被唱到的大部分时间里它正是最大的那一个。
+/// 逐字轴只给起点(每个字那个 `time` 是绝对秒数),所以上一个字唱到哪儿结束的,取的就是
+/// 这一个字的起点 —— 于是涨与退共用同一个进度。上一字的顶格高度按它自己占的时长算:
+/// 字太短、够不着顶也不是 bug,退回去时从够着的地方退,不会先「啪」地补一下。
+///
+/// 没有逐字轴、还没开口、下标越界、字自身是空串,都给空表 —— 视图退化成「只按颜色切」。
+/// 增量小到看不出(0.01px)的段直接不进:留着一个字号相同的段只是多包一层 div。
+///
+/// `ends_at` 是下一行的起点,只用来处理行末那个字:它没有下一个字来接手,而换行之后
+/// 整行退出逐字排版,不自己退回去就会在换行那一帧从顶格直落基础字号。
+pub fn emphasis(
+    line: &LyricLine,
+    active: Option<usize>,
+    position: f64,
+    ends_at: Option<f64>,
+) -> Vec<(Range<usize>, f32)> {
+    let Some(at) = active else {
+        return Vec::new();
+    };
+    let Some(word) = line.words.get(at) else {
+        return Vec::new();
+    };
+    let u = word_progress(line, active, position, ends_at);
+    let mut marks: Vec<(Range<usize>, f32)> = Vec::new();
+    if let Some(span) = focus_span(line, Some(at)) {
+        let mut grow = WORD_GAIN * u;
+        // 行末那一字没人接手,还得赶在这一行结束前退干净:剩下的时长不够一段接力时就开始收,
+        // 退到 0 那一刻正好是换行 —— 屏幕上只是这一行淡下去,没有尺寸突变。
+        if let (Some(end), true) = (ends_at, at + 1 == line.words.len()) {
+            let left = (end - position) as f32;
+            grow = grow.min(WORD_GAIN * unit(left / word_life((end - word.time) as f32)));
+        }
+        marks.push((span, grow));
+    }
+    if let Some(prev) = at.checked_sub(1).and_then(|ix| line.words.get(ix)) {
+        let back = word_peak(word.time - prev.time) * (1.0 - u);
+        if let Some(span) = focus_span(line, Some(at - 1)) {
+            marks.push((span, back));
+        }
+    }
+    marks.retain(|(_, gain)| *gain > 0.01);
+    marks
+}
+
 /// 当前行该拆成几段来画。
 ///
 /// 拆段是因为 gpui 的 `HighlightStyle` 只有颜色、字重、斜体、底色,**没有 `font_size`**,
-/// 一个文本块内部改不了单个字的大小。拆到段而不是拆到字:除在唱那一段其余都是基础字号,
-/// 一行通常就三段(已唱 / 在唱 / 未唱),元素层数少一层,重排也少一处。
+/// 一个文本块内部改不了单个字的大小。切点只取「已唱点」、[`emphasis`] 给的段界与
+/// `fill` 那一字的头尾,其余地方不切 —— 一行通常三到四段,元素层数少一层,重排也少一处。
 ///
-/// `focus` 是 None(没有逐字轴、还没开口、那一字是空串)时退成「已唱 / 未唱」两段。
-pub fn focus_runs(text: &str, sung: usize, focus: Option<Range<usize>>, base: f32) -> Vec<Run> {
+/// `marks` 是空表(没有逐字轴、还没开口、那一字是空串)时退成「已唱 / 未唱」两段。
+/// `fill` 是正在唱那一字的字节区间加它该填到几分亮;不传就没人被单独涂色。
+pub fn focus_runs(
+    text: &str,
+    sung: usize,
+    marks: &[(Range<usize>, f32)],
+    fill: Option<(Range<usize>, f32)>,
+    base: f32,
+) -> Vec<Run> {
     let len = text.len();
     let sung = boundary(text, sung);
-    // 两个切点:在唱那一字的头与尾。下标可能来自另一句(换歌的那一两帧,时钟还留着
-    // 上一首的句号),所以一律钳到「已唱」以内。
-    let (head, tail) = match focus {
-        Some(span) => {
+    // 先把记号收拾成「必定落在字符边界上、必定在已唱区间之内」的样子。下标可能来自
+    // 另一首(换歌的那一两帧,时钟还留着上一句的句号),所以先挪到边界再钳。
+    let marks: Vec<(usize, usize, f32)> = marks
+        .iter()
+        .filter(|(_, gain)| gain.is_finite() && *gain > 0.0)
+        .map(|(span, gain)| {
             let head = boundary(text, span.start).min(sung);
-            (head, boundary(text, span.end).clamp(head, sung))
-        }
-        None => (sung, sung),
-    };
+            (head, boundary(text, span.end).clamp(head, sung), *gain)
+        })
+        .filter(|(head, tail, _)| tail > head)
+        .collect();
+    // 填色那一段不能钳到已唱区间里:它的意义就是「这一个字正在被填」,得整段单独成段。
+    let fill = fill.and_then(|(span, value)| {
+        let head = boundary(text, span.start);
+        let tail = boundary(text, span.end).max(head);
+        (tail > head).then_some((head, tail, unit(value)))
+    });
+    // 切点:行首、已唱点、行尾,再上每一段的头与尾。
+    let mut cuts: Vec<usize> = vec![0, sung, len];
+    cuts.extend(marks.iter().flat_map(|(head, tail, _)| [*head, *tail]));
+    cuts.extend(fill.map(|(head, tail, _)| [head, tail]).unwrap_or_default());
+    cuts.sort_unstable();
+    cuts.dedup();
     let mut runs: Vec<Run> = Vec::new();
-    let mut from = 0usize;
-    // 按止点依次排开;空段不进,相邻同规格的并进上一段,于是 None 那一支正好合成两段。
-    for (to, size, lit) in [
-        (head, base, true),
-        (tail, base + WORD_GAIN, true),
-        (sung, base, true),
-        (len, base, false),
-    ] {
-        if to == from {
-            continue;
-        }
+    // 逐段量字号;没被任何一段覆盖的地方就是基础值。相邻同规格的再并上去,
+    // 于是空表那一支正好合成两段。
+    for pair in cuts.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        let gain = marks
+            .iter()
+            .filter(|(head, tail, _)| *head <= from && to <= *tail)
+            .fold(0.0f32, |acc, &(_, _, each)| f32::max(acc, each));
+        let glow = fill
+            .filter(|(head, tail, _)| *head <= from && to <= *tail)
+            .map(|(_, _, value)| value);
+        let (size, lit) = (base + gain, from < sung);
         match runs.last_mut() {
-            Some(last) if last.size == size && last.lit == lit => last.range.end = to,
+            Some(last) if last.size == size && last.lit == lit && last.glow == glow => {
+                last.range.end = to;
+            }
             _ => runs.push(Run {
                 range: from..to,
                 size,
                 lit,
+                glow,
             }),
         }
-        from = to;
     }
     runs
 }

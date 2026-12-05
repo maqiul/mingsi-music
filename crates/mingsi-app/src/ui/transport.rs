@@ -41,21 +41,26 @@ impl Shell {
                 "prev",
                 Control::side(Glyph::Prev, has_song),
                 cx,
-                |this, cx| this.send(Command::Prev, cx),
+                |this, _, cx| this.send(Command::Prev, cx),
             ))
             .child(
                 // 先就地翻转图标,再让引擎落定:等一个来回的话按钮会显得迟钝。
-                self.control("toggle", Control::main(toggle, has_song), cx, |this, cx| {
-                    this.state.audio_on = !this.state.audio_on;
-                    this.send(Command::TogglePlay, cx);
-                    cx.notify();
-                }),
+                self.control(
+                    "toggle",
+                    Control::main(toggle, has_song),
+                    cx,
+                    |this, _, cx| {
+                        this.state.audio_on = !this.state.audio_on;
+                        this.send(Command::TogglePlay, cx);
+                        cx.notify();
+                    },
+                ),
             )
             .child(self.control(
                 "next",
                 Control::side(Glyph::Next, has_song),
                 cx,
-                |this, cx| this.send(Command::Next, cx),
+                |this, _, cx| this.send(Command::Next, cx),
             ))
             .into_any_element()
     }
@@ -185,7 +190,7 @@ impl Shell {
                 "queue-open",
                 Control::side(Glyph::Queue, true),
                 cx,
-                |this, cx| {
+                |this, _, cx| {
                     this.queue_open = !this.queue_open;
                     cx.notify();
                 },
