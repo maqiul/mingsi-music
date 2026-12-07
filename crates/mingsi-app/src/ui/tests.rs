@@ -14,8 +14,8 @@ use super::settings::{CLOSES, close_rows};
 use super::signals::{clip_callback, member_note, notice_of, quality_gap, refresh_of};
 use super::tint::{average_rgb, page_colors, rgb_to_hsl};
 use super::tone::{
-    Tone, access_label, album_line, artists_line, duration_label, eyebrow, index_label,
-    played_label, quality_badge, source_badge, spaced, toast_items, tone_bg, tone_color, tone_of,
+    Tone, album_line, artists_line, duration_label, eyebrow, index_label, played_label,
+    preview_mark, source_badge, spaced, toast_items, tone_bg, tone_color, tone_of,
 };
 use super::{GEOMETRY_QUIET, Settled, font_factor, radius_factor};
 use crate::appearance::{
@@ -25,7 +25,6 @@ use crate::events::{Command, Event, NoticeLevel, Playing, Quality};
 use crate::state::{Notice, Tab, ViewState, active_line_at};
 use chrono::{DateTime, Local};
 use gpui::{Hsla, point, px};
-use gpui_widgets::TagColor;
 use mingsi_proto::types::Artist;
 use mingsi_proto::types::{Access, Album, AuthState, LyricLine, Track, Word};
 use std::time::{Duration, Instant};
@@ -198,10 +197,11 @@ fn second_line_prefers_translation_over_romanization() {
 }
 
 #[test]
-fn access_label_covers_all_three_states() {
-    assert_eq!(access_label(Access::Full), "完整");
-    assert_eq!(access_label(Access::Preview), "试听");
-    assert_eq!(access_label(Access::Unknown), "未知");
+fn preview_mark_only_flags_a_preview() {
+    // 只有试听才挂角标。完整不挂是用户要的安静,未知不挂是宁可不说也不编。
+    assert_eq!(preview_mark(Access::Preview), Some("试"));
+    assert_eq!(preview_mark(Access::Full), None);
+    assert_eq!(preview_mark(Access::Unknown), None);
 }
 
 #[test]
@@ -1355,25 +1355,6 @@ fn banner_only_shows_when_something_is_blocking() {
     assert_eq!(notice_of(&offline).unwrap().0, Tone::Info);
     offline.playing.as_mut().unwrap().duration_seconds = Some(200.0);
     assert!(notice_of(&offline).is_none(), "一切正常就该闭嘴");
-}
-
-#[test]
-fn quality_badge_keeps_preview_loud() {
-    let (text, color) = quality_badge(&Playing {
-        quality: "128kbps".into(),
-        access: Access::Full,
-        ..Default::default()
-    });
-    assert_eq!(text, "128kbps · 完整");
-    assert_eq!(color, TagColor::Default);
-    let (text, color) = quality_badge(&Playing {
-        quality: " ".into(),
-        access: Access::Preview,
-        ..Default::default()
-    });
-    // 没有音质信息也不能空着:权限才是用户更该知道的那半。
-    assert_eq!(text, "试听");
-    assert_eq!(color, TagColor::Warning);
 }
 
 #[test]

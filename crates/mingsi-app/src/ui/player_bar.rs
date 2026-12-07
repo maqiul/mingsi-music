@@ -13,12 +13,12 @@ use gpui::{
     AnyElement, Context, CursorStyle, FontWeight, InteractiveElement, IntoElement, ParentElement,
     Styled, div, prelude::*, px,
 };
-use gpui_widgets::{Tag, theme};
+use gpui_widgets::theme;
 
 use crate::events::Playing;
 
 use super::cover::cover_mark;
-use super::tone::{muted_text, quality_badge};
+use super::tone::{muted_text, preview_mark};
 use super::{PLAYER_BAR, Shell, fs, rad};
 
 impl Shell {
@@ -145,29 +145,55 @@ impl Shell {
                 )
                 .into_any_element();
         };
-        let (badge, badge_color) = quality_badge(p);
+        let preview = preview_mark(p.access);
         div()
             .flex()
             .flex_row()
             .items_center()
             .gap_3()
             .min_w_0()
-            .child(self.cover(
-                0,
-                52.,
-                cover_mark(&p.title),
-                p.cover_url.as_deref(),
-                &p.track_id,
-            ))
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(self.cover(
+                        0,
+                        52.,
+                        cover_mark(&p.title),
+                        p.cover_url.as_deref(),
+                        &p.track_id,
+                    ))
+                    // 试听才挂的一枚红「试」,压在封面右上角。它不占艺人那一行的宽度:
+                    // 那个角本来空着。封面是什么图我们管不了,所以底给实心红、字给白 ——
+                    // 半透的浅红压在封面上等于没涂。
+                    .when_some(preview, |d, mark| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(16.))
+                                .px_1()
+                                .rounded(px(4.))
+                                .bg(theme::danger())
+                                .text_color(theme::Color::from_hex(0xFFFFFF).hsla())
+                                .text_size(fs(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(mark),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_0p5()
                     // 栏子自己也得能缩。外层那块是缩了的,栏子若不写这一句就照内容的
-                    // 最大宽摆,块一缩它不缩,角标就此顶穿出灰底压在收藏键上——
-                    // 同色的药丸叠在同色的播放条上,看上去像被切掉了一截。
-                    // 栏子有了确定宽度,里头那行 `flex_1` 的艺人才拿得到可省的额度。
+                    // 最大宽摆,块一缩它不缩,长艺人表就此顶穿到收藏键那一片上。
+                    // 栏子有了确定宽度,里头那行艺人才拿得到可省的额度。
                     .flex_initial()
                     .min_w_0()
                     .max_w(px(320.))
@@ -181,29 +207,13 @@ impl Shell {
                             .child(p.title.clone()),
                     )
                     .child(
-                        // 剩余全给艺人串,角标一颗不许被挤:长艺人表在这里断成省略号,
-                        // 而不是把角标顶出栏外。`min_w_0` 是艺人串能缩下去的前提。
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(theme::text_tertiary())
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(p.artists.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .child(Tag::new(badge).color(badge_color).bordered(false)),
-                            ),
+                            .text_xs()
+                            .text_color(theme::text_tertiary())
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(p.artists.clone()),
                     ),
             )
             .into_any_element()

@@ -4,10 +4,10 @@
 //! 时长显示、权限措辞这类「看一眼就知道对不对」的规则集中放在这儿,免得散在各页面里。
 
 use gpui::Hsla;
-use gpui_widgets::{TagColor, ToastItem, theme};
+use gpui_widgets::{ToastItem, theme};
 use mingsi_proto::types::{Access, Track};
 
-use crate::events::{NoticeLevel, Playing};
+use crate::events::NoticeLevel;
 use crate::state::{Notice, Tab, ViewState};
 
 /// 界面只分三档配色,插件爱写 error/E/error 都归到这儿。
@@ -177,26 +177,11 @@ pub fn spaced(text: &str) -> String {
         .join("  ")
 }
 
-/// 权限角标的人话。
-pub fn access_label(access: Access) -> &'static str {
-    match access {
-        Access::Full => "完整",
-        Access::Preview => "试听",
-        _ => "未知",
-    }
-}
-
-/// 在播曲目的音质角标。试听与完整必须一眼分开——那是「为什么只播了 30 秒」的答案。
-pub fn quality_badge(playing: &Playing) -> (String, TagColor) {
-    let access = access_label(playing.access);
-    let color = match playing.access {
-        Access::Preview => TagColor::Warning,
-        Access::Full => TagColor::Default,
-        _ => TagColor::Orange,
-    };
-    let quality = playing.quality.trim();
-    if quality.is_empty() {
-        return (access.to_string(), color);
-    }
-    (format!("{quality} · {access}"), color)
+/// 试听片段才挂的那一枚角标:一个字「试」。
+///
+/// 完整与未知都不挂。以前这一处写的是「standard · 完整」那样的长串,而播放条那一栏封顶
+/// 320 像素 —— 长串一挤就顶穿出灰底,看着像被切掉了一截。音质本身在设置页与提示里
+/// 都说得出,这里真正要一眼看见的只有「为什么只播了 30 秒」这一件事。
+pub fn preview_mark(access: Access) -> Option<&'static str> {
+    (access == Access::Preview).then_some("试")
 }
