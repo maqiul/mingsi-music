@@ -3076,7 +3076,7 @@ dependencies = [
 
 [[package]]
 name = "mingsi-app"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "crossbeam-channel",
@@ -3101,7 +3101,7 @@ dependencies = [
 
 [[package]]
 name = "mingsi-library"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "mingsi-proto",
@@ -3114,14 +3114,14 @@ dependencies = [
 
 [[package]]
 name = "mingsi-lyrics"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "mingsi-proto",
 ]
 
 [[package]]
 name = "mingsi-player"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "mingsi-library",
  "mingsi-lyrics",
@@ -3132,7 +3132,7 @@ dependencies = [
 
 [[package]]
 name = "mingsi-plugin"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "crossbeam-channel",
  "mingsi-proto",
@@ -3145,7 +3145,7 @@ dependencies = [
 
 [[package]]
 name = "mingsi-proto"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3154,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "mingsi-source-huawei"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64",
  "chrono",
